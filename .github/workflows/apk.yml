@@ -83,7 +83,7 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
+    if: needs.ios-kept.outputs.hit != 'true' && github.repository == 'tiann/iDroid'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -250,23 +250,55 @@ jobs:
       # it again.
       - uses: actions/cache/restore@v6
         id: kept
+        if: github.repository == 'tiann/iDroid'
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
       - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: github.repository == 'tiann/iDroid' && steps.kept.outputs.cache-hit != 'true'
         with:
           name: ios
           path: build/ios
       - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: github.repository == 'tiann/iDroid' && steps.kept.outputs.cache-hit != 'true'
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+        if: github.repository == 'tiann/iDroid'
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+      - name: Reuse untouched iOS guest parts from matching upstream beta APK (fork without xcode-27 runner)
+        if: github.repository != 'tiann/iDroid'
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
+          curl -fsSL -o "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" \
+            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+          echo "324a9294064b00c4a1e62afd220e2fa281dfb55930560412e897817e9f6b628f  $RUNNER_TEMP/upstream-apk/iDroid-beta.apk" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" 'assets/*' -d "$RUNNER_TEMP/upstream-assets"
+          A="$RUNNER_TEMP/upstream-assets/assets"
+          mkdir -p build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
+            build/camera build/guest-airplay build/guest-audio build/guest-audio-mac \
+            build/guest-gamepad build/guest-installer/share build/guest-dns build/guest-location
+          cp -R "$A/gpu/reims-graphics.bundle" build/gpu/bundle/
+          [ ! -d "$A/gpu-watch/reims-graphics.bundle" ] || cp -R "$A/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
+          [ ! -d "$A/gpu-mac/reims-graphics.bundle" ] || cp -R "$A/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
+          cp "$A/camera/ISP.mediacapture" build/camera/
+          cp "$A/airplay/H264H7.videoencoder" build/guest-airplay/
+          cp -R "$A/audio/iDroidAudio.driver" build/guest-audio/
+          [ ! -d "$A/gamepad/GamepadOutput.plugin" ] || cp -R "$A/gamepad/GamepadOutput.plugin" build/guest-gamepad/
+          [ ! -d "$A/audio-mac/iDroidAudio.driver" ] || cp -R "$A/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
+          for f in idroid-installd idroid-pkgclient idroid-map-snapshot.dylib idroid-sensors.dylib; do
+            [ ! -f "$A/daemons/$f" ] || cp "$A/daemons/$f" build/guest-installer/
+          done
+          [ ! -f "$A/daemons/idroid-dns" ] || cp "$A/daemons/idroid-dns" build/guest-dns/
+          [ ! -f "$A/daemons/idroid-location" ] || cp "$A/daemons/idroid-location" build/guest-location/
+          [ ! -f "$A/daemons-mac/idroid-dns" ] || cp "$A/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
+          [ ! -f "$A/daemons-mac/idroid-mac-input" ] || cp "$A/daemons-mac/idroid-mac-input" build/guest-installer/idroid-mac-input
+          [ ! -d "$A/share/Payload" ] || cp -R "$A/share/Payload" build/guest-installer/share/
+          rm -rf "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
