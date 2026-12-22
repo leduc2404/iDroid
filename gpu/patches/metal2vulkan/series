@@ -93,3 +93,4 @@ Own-kernels-work-the-YCbCr-store-in-32-bits-where-it.patch
 Decode-padded-photo-planes-in-compute-argument-buffe.patch
 Sample-single-level-BGR10-XR-sRGB-images-in-linear-l.patch
 Runtime-split-set-1-and-set-2-rebind-counters-with-a.patch
+Runtime-query-external-buffer-requirements-via-vkCre.patch
