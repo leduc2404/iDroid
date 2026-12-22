@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leduc2404 <led06276@gmail.com>
+Date: Tue, 22 Dec 2026 21:38:01 +0700
+Subject: [PATCH] Runtime: let an idle long allocation serve a slightly shorter
+ take
+
+An animation that resizes its scratch textures each frame takes a slightly different long length (> ALLOCATION_LEN) each frame; with exact lengths alone every frame made and freed its own allocations (e.g. Liquid Glass RGBA16Float layers on Adreno 840: 126 allocations of 16-30 MiB/s zeroed by kgsl_sharedmem_alloc).
+
+Allow an idle long allocation (live == 0) to also serve a long take (> ALLOCATION_LEN) that leaves at most a quarter unused (LONG_SLACK = 4), and bump RUNTIME_VERSION from 2661 to 2662. Includes a unit test covering the slack boundary, reuse counter, and unit-length exclusion with a 20 MiB allocation.
+
+Adapted from tiann/iDroid PR #3739 (RandOm <takekazeX@ink2.top>).
+
+Upstream-Status: Pending
+Signed-off-by: leduc2404 <led06276@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 88 ++++++++++++++++++++---
+ crates/metal2vulkan/src/cache/mod.rs      |  2 +-
+ 2 files changed, 81 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 73c226912dd83dadd1b8e325af187b4f47650453..3b6acc41d52778539c20b43366dab11806950f26 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
+ /// none past the baseline, and 256 MiB about 5 ms; freeing 16 MiB of Shared memory holds one for
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+-/// once: the allocation it makes, a long allocation, serves later takes of that length.
++/// once: the allocation it makes, a long allocation, serves later takes of that length, and while
++/// idle a take a little shorter ([`LONG_SLACK`]).
+ pub(crate) const ALLOCATION_LEN: u64 = 16 << 20;
+ 
++/// The share of an idle long allocation's length a shorter long take may leave unused in it: a
++/// quarter.
++const LONG_SLACK: u64 = 4;
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -918,12 +923,78 @@ impl Allocation {
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+-    /// for a take of exactly its length.
++    /// for a take of exactly its length, or, while it is idle, for a long take it holds with at
++    /// most a [`LONG_SLACK`] of its length to spare. An animation that resizes its scratch
++    /// textures each frame takes a slightly different long length each frame; with exact lengths
++    /// alone every frame made and freed its own allocations (a folder opening in the App Library
++    /// on an Adreno 840: 126 allocations of 16 to 30 MiB a second, each zeroed by the driver).
+     fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++        !self.retiring
++            && (self.unit()
++                || self.len == len
++                || (self.live == 0
++                    && len > ALLOCATION_LEN
++                    && len <= self.len
++                    && self.len - len <= self.len / LONG_SLACK))
+     }
+ }
+ 
++/// An idle long allocation serves a long take that leaves at most a [`LONG_SLACK`] of it unused,
++/// at its start, counted a long reuse, and again once given back. A take that would leave more
++/// unused, and a take no longer than a unit (even within slack of a 20 MiB allocation), do not
++/// land in it.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++#[test]
++fn an_idle_long_allocation_serves_a_slightly_shorter_long_take() {
++    use ash::vk::Handle;
++    let push_long = |pool: &Pool, class: MemoryClass, len: u64| {
++        let mut state = pool.lock();
++        let id = allocation_number(&mut state);
++        let memory = vk::DeviceMemory::from_raw(id.0);
++        state.push(Allocation {
++            id,
++            class,
++            memory,
++            buffer: vk::Buffer::from_raw(id.0),
++            address: id.0 * len,
++            len,
++            mapping: None,
++            device_local: true,
++            spilled: false,
++            free: Ranges::new(len),
++            live: 0,
++            placed: 0,
++            texture: false,
++            idle_since: pool.stamp(),
++            wait: Wait::Progress(0),
++            made: (0, 0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        });
++        memory
++    };
++    let class = MemoryClass::Private;
++    let len = 24 << 20;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let allocation = push_long(&pool, class, len);
++    let shortest = len - len / LONG_SLACK;
++    assert!(pool.land_for_test(class, shortest - (64 << 10)).is_none());
++    for _ in 0..2 {
++        let previous = pool.counters.metrics().private_long_reuses;
++        let memory = pool
++            .land_for_test(class, shortest)
++            .expect("a quarter shorter take");
++        assert_eq!(memory.memory, allocation);
++        assert_eq!(memory.base(), 0);
++        assert_eq!(pool.counters.metrics().private_long_reuses - previous, 1);
++        pool.give_back(memory);
++    }
++    let unit_pool = Pool::new(None, Counters::new(), 1, 16);
++    let _ = push_long(&unit_pool, class, 20 << 20);
++    assert!(unit_pool.land_for_test(class, ALLOCATION_LEN).is_none());
++}
++
+ /// What one allocation adds to its class's gauges ([`Pool::settle`]): its bytes where it is idle;
+ /// one where it holds a block; its bytes where it is a long allocation a later take reused; where
+ /// it holds a block and no texture block, its bytes, its blocks' bytes, and its bytes and one
+@@ -985,7 +1056,8 @@ impl Share {
+ /// The pool: every allocation of each class, and the ranges of each that no block holds.
+ ///
+ /// A take is the first free range of the class's allocations that fits it, in the order the
+-/// allocations were made; a long allocation serves only takes of its own length. Where none fits,
++/// allocations were made; a long allocation serves takes of its own length, and while idle a
++/// long take a little shorter ([`Allocation::serves`]). Where none fits,
+ /// the take makes an allocation itself, of [`ALLOCATION_LEN`] or of its own length where that is
+ /// longer. A block given back is a free range of its allocation at once. The block-maker thread
+ /// ([`run`]) makes an allocation of a class while the class holds no wholly free unit
+@@ -2197,10 +2269,10 @@ impl Pool {
+     }
+ 
+     /// Takes a block of `class` of at least `len` bytes for `core`: the first free range that
+-    /// fits, in the order the allocations were made, a long allocation only for a take of its own
+-    /// length; with no Vulkan call. Where none fits, a range of an allocation made here, of
+-    /// [`ALLOCATION_LEN`] or the block's length where that is longer, which the consumer's
+-    /// [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
++    /// fits, in the order the allocations were made, a long allocation only for a take it serves
++    /// ([`Allocation::serves`]); with no Vulkan call. Where none fits, a range of an allocation
++    /// made here, of [`ALLOCATION_LEN`] or the block's length where that is longer, which the
++    /// consumer's [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
+     ///
+     /// Err: [`Limit::BlockLen`] past the device's longest allocation or buffer;
+     /// what [`make_allocation`] returns, [`Limit::AllocationAddress`] among
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 3f3cfecc8273f30cf56cb063f7da5e565b88c533..95e589d2ceb6376868b340d848ea1ede6e849fa8 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2661;
++pub const RUNTIME_VERSION: u32 = 2662;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
