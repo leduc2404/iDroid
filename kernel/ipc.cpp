@@ -271,6 +271,7 @@ struct Ipc {
   ExcAction host_exc[kExcSlots];  // host exception handlers (indexed by exception type bit)
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
+  SetLink* free_set_links;          // intrusive freelist of recycled SetLink records (port_next)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
 };
@@ -806,7 +807,13 @@ void port_clear_ready(Port& p) {
 void set_link(uint32_t port_id, uint32_t set_id) {
   Port& p = g->ports[port_id];
   Port& s = g->ports[set_id];
-  SetLink* l = shm::make<SetLink>();
+  SetLink* l = g->free_set_links;
+  if (l) {
+    g->free_set_links = l->port_next;
+    *l = {};
+  } else {
+    l = shm::make<SetLink>();
+  }
   l->port = port_id;
   l->set = set_id;
   l->port_next = p.sets;
@@ -833,7 +840,8 @@ void set_unlink(SetLink* l) {
   else p.sets = l->port_next;
   if (l->port_next) l->port_next->port_prev = l->port_prev;
   if (p.nsets) --p.nsets;
-  shm::free(l);
+  l->port_next = g->free_set_links;
+  g->free_set_links = l;
 }
 
 // Port `id` leaves every set it is a member of.

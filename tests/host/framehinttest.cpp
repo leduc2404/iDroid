@@ -1305,13 +1305,17 @@ void test_parse_proc_stat() {
   check(FrameHint::classify_vgpu_role("rvg-control") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-refresh") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-ring0-2") == FrameHint::VgpuRole::kControl &&
+            FrameHint::classify_vgpu_role("reims-vgpu.rt-h") == FrameHint::VgpuRole::kControl &&
             FrameHint::classify_vgpu_role("rvg-lane-0x1000") == FrameHint::VgpuRole::kLane &&
             FrameHint::classify_vgpu_role("rvg-queue-0") == FrameHint::VgpuRole::kQueue &&
             FrameHint::classify_vgpu_role("rvg-helper") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("rvg-surfaces-0") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("rvg-views-0") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("rvg-into-pages-") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("reims-vgpu.page") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("ImageReader-117") == FrameHint::VgpuRole::kOther &&
             FrameHint::classify_vgpu_role("mali-event-hand") == FrameHint::VgpuRole::kOther,
-        "kVgpu sub-roles rank control/ring0, lanes, support/driver workers and queues");
+        "kVgpu sub-roles rank control/ring0/handoff, lanes, support/copy/driver workers and queues");
 }
 
 void test_active_vgpu_evicts_sleeping_queues_without_idle_churn() {
@@ -2005,6 +2009,336 @@ void test_live_proc_drops_vanished_host_tid() {
   }
 }
 
+void test_no_import_workers_and_fresh_other_priority() {
+  for (const char* comm :
+       {"reims-vgpu.rt-h", "reims-vgpu.rt-h\n", "reims-vgpu.rt-handed-on", "reims-vgpu.page",
+        "reims-vgpu.page\n", "reims-vgpu.page-copy.0", "rvg-into-pages-", "rvg-into-pages-\n",
+        "rvg-into-pages-0", "rvg-views-0", "rvg-views-12\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"reims-vgpu.rt-", "reims-vgpu.pag", "reims-vgpu.pres", "reims-vgpu.prec",
+                           "rvg-into-pages", "rvg-views-", "rvg-views-age", "rvg-views-age\n",
+                           "rvg-views-let-g", "rvg-views-0x"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+  }
+
+  // 1) On 5-cap and 6-cap devices, early-TID completion-handoff, staged-copy, and views workers
+  // never displace self, reims-vgpu.wind, or the four core kFrame threads; once slots past kFrame
+  // are available, reims-vgpu.rt-h (kControl) enters ahead of kOther workers and kHost threads,
+  // while rvg-views-age and rvg-views-let-g remain excluded in kLibrary.
+  {
+    static const std::vector<FrameHint::Thread>* comm_table = nullptr;
+    const std::vector<FrameHint::Thread> entries = {
+        {101, "gpu-host"},
+        {105, "rvg-views-age"},
+        {106, "rvg-views-let-g"},
+        {110, "reims-vgpu.page"},
+        {111, "rvg-into-pages-"},
+        {112, "rvg-views-0"},
+        {113, "reims-vgpu.rt-h"},
+        {500, "m2v-submit"},
+        {501, "m2v-complete"},
+        {502, "gpu-service"},
+        {503, "display-link"},
+        {600, "reims-vgpu.wind"},
+        {950, "reporter"},
+    };
+    comm_table = &entries;
+    auto comm_seams = [] {
+      auto seams = test_seams();
+      seams.thread_kind = [](int32_t tid) {
+        for (const FrameHint::Thread& entry : *comm_table)
+          if (entry.tid == tid) return FrameHint::classify_comm(entry.comm.c_str());
+        return FrameHint::ThreadKind::kHost;
+      };
+      seams.vgpu_role = [](int32_t tid) {
+        for (const FrameHint::Thread& entry : *comm_table)
+          if (entry.tid == tid) return FrameHint::classify_vgpu_role(entry.comm.c_str());
+        return FrameHint::VgpuRole::kOther;
+      };
+      return seams;
+    };
+
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 5;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502}),
+            "under cap 5, early-TID reims-vgpu.rt-h/page/into-pages/views stay behind core kFrame threads");
+    }
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 6;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503}),
+            "under cap 6, all four core kFrame threads stay ahead of no-import kVgpu workers");
+    }
+    {
+      Fake fake;
+      g = &fake;
+      fake.self = 950;
+      fake.cap = fake.refuse_above = 8;
+      for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+      FrameHint hint(seam_say, comm_seams(), &fake);
+      second(hint);
+      check(fake.made.size() == 2 &&
+                fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503, 113, 110}),
+            "past kFrame, reims-vgpu.rt-h (kControl) ranks ahead of kOther workers and kHost threads while age/let-go stay excluded");
+    }
+  }
+
+  // 2) Under MediaTek's 31-thread ADPF cap filled with sleeping boot-time rvg-queue-* daemons,
+  // lazily spawned 0-tick reims-vgpu.rt-h (kControl), rvg-into-pages-, reims-vgpu.page,
+  // rvg-views-0, and replacement ImageReader-* (kOther) evict sleeping rvg-queue-* immediately,
+  // stay protected across idle pauses and fresh rvg-lane-* bursts with zero setThreads churn.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+      return std::find(tids.begin(), tids.end(), want) != tids.end();
+    };
+    fake.now = 1000000000;
+    hint.report(5000000, 8333333, true, true);
+
+    std::vector<FrameHint::Thread> snap = {
+        {10, "display-link-rx", 4}, {11, "reims-vgpu.wind", 6}, {12, "m2v-submit", 8},
+        {13, "m2v-complete", 7},    {14, "gpu-service", 5},     {15, "display-link", 3},
+        {16, "rvg-control", 9},     {110, "ImageReader-117", 4}, {115, "mali-event-hand", 5},
+    };
+    for (int32_t tid = 200; tid < 230; ++tid)
+      snap.push_back({tid, "rvg-queue-" + std::to_string(tid - 200), 10});
+    auto step = [&]() {
+      fake.now += 2000000000;
+      hint.offer_threads(snap);
+      hint.report(5000000, 8333333, true, true);
+    };
+
+    step();
+    check(fake.sets == 1 && fake.set_to.back().size() == 31 && has_tid(fake.set_to.back(), 221) &&
+              !has_tid(fake.set_to.back(), 222),
+          "initial 31-thread session fills remaining slots with sleeping boot-time rvg-queue-* daemons");
+
+    // Lazy spawn at 0 ticks: completion handoff, staged download, 3x parallel page-copy pool,
+    // views worker, replacement ImageReader-118, plus excluded age/let-go background threads.
+    snap.push_back({5001, "reims-vgpu.rt-h", 0});
+    snap.push_back({5002, "rvg-into-pages-", 0});
+    snap.push_back({5003, "reims-vgpu.page", 0});
+    snap.push_back({5004, "reims-vgpu.page", 0});
+    snap.push_back({5005, "reims-vgpu.page", 0});
+    snap.push_back({5006, "rvg-views-0", 0});
+    snap.push_back({5007, "ImageReader-118", 0});
+    snap.push_back({5008, "rvg-views-age", 50});
+    snap.push_back({5009, "rvg-views-let-g", 50});
+    step();
+    const auto& after_spawn = fake.set_to.back();
+    check(fake.sets == 2 && after_spawn.size() == 31 && has_tid(after_spawn, 16) &&
+              has_tid(after_spawn, 110) && has_tid(after_spawn, 115) &&
+              has_tid(after_spawn, 5001) && has_tid(after_spawn, 5002) &&
+              has_tid(after_spawn, 5003) && has_tid(after_spawn, 5004) &&
+              has_tid(after_spawn, 5005) && has_tid(after_spawn, 5006) &&
+              has_tid(after_spawn, 5007) && !has_tid(after_spawn, 5008) &&
+              !has_tid(after_spawn, 5009) && !has_tid(after_spawn, 221),
+          "fresh 0-tick reims-vgpu.rt-h, staged-copy, views, and replacement ImageReader evict sleeping rvg-queue-* under 31-cap");
+
+    // Idle stability: 0 ticks and 1-tick noise on evicted queues produce zero setThreads churn.
+    step();
+    for (FrameHint::Thread& t : snap)
+      if (t.tid >= 215 && t.tid < 230) t.ticks += 1;
+    step();
+    check(fake.sets == 2,
+          "promoted no-import and replacement display-reader workers stay warm at idle without setThreads churn");
+
+    // Fresh foreground lanes evict remaining sleeping queues, keeping reims-vgpu.rt-h and kOther intact.
+    snap.push_back({5101, "rvg-lane-0x1000", 0});
+    snap.push_back({5102, "rvg-lane-0x2000", 0});
+    step();
+    const auto& after_lanes = fake.set_to.back();
+    check(fake.sets == 3 && after_lanes.size() == 31 && has_tid(after_lanes, 5001) &&
+              has_tid(after_lanes, 5002) && has_tid(after_lanes, 5003) &&
+              has_tid(after_lanes, 5006) && has_tid(after_lanes, 5007) &&
+              has_tid(after_lanes, 5101) && has_tid(after_lanes, 5102),
+          "fresh foreground lanes evict sleeping queues before held reims-vgpu.rt-h and kOther workers");
+
+    // Same-TID recycled respawn: unheld tid 229 (previously sleeping rvg-queue-29 with ticks=11)
+    // is recycled as 0-tick ImageReader-119 (kOther, fresh_vgpu=true) with the same TID roster;
+    // it promotes immediately over a sleeping rvg-queue-* without needing >= 2 ticks.
+    for (FrameHint::Thread& t : snap) {
+      if (t.tid == 229) {
+        t.comm = "ImageReader-119";
+        t.ticks = 0;
+      }
+    }
+    step();
+    check(fake.sets == 4 && fake.set_to.back().size() == 31 && has_tid(fake.set_to.back(), 229) &&
+              has_tid(fake.set_to.back(), 5001) && has_tid(fake.set_to.back(), 5002),
+          "same-TID recycled 0-tick kOther respawn promotes over sleeping rvg-queue-* under 31-cap");
+  }
+
+  // 3) When a capped session has no sleeping rvg-queue-* left to evict (all kVgpu slots held by
+  // kControl and kOther), a fresh 0-tick kOther does not displace held kOther or churn at idle.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    fake.cap = fake.refuse_above = 8;
+    FrameHint hint(seam_say, test_seams(), &fake);
+    auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+      return std::find(tids.begin(), tids.end(), want) != tids.end();
+    };
+    fake.now = 1000000000;
+    hint.report(5000000, 8333333, true, true);
+    std::vector<FrameHint::Thread> snap = {
+        {10, "display-link-rx", 4}, {11, "reims-vgpu.wind", 6}, {12, "m2v-submit", 8},
+        {13, "m2v-complete", 7},    {14, "gpu-service", 5},     {15, "display-link", 3},
+        {16, "rvg-control", 9},     {110, "ImageReader-117", 4},
+    };
+    fake.threads.clear();
+    for (const auto& t : snap) fake.threads.push_back(t.tid);
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == 1 && fake.set_to.back().size() == 8 && has_tid(fake.set_to.back(), 110),
+          "8-cap session holds 6 core threads, rvg-control, and ImageReader-117");
+    snap.push_back({5003, "reims-vgpu.page", 0});
+    fake.threads.push_back(5003);
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.set_to.back().size() == 8 && has_tid(fake.set_to.back(), 16) &&
+              has_tid(fake.set_to.back(), 110) && !has_tid(fake.set_to.back(), 5003),
+          "fresh 0-tick kOther does not displace held kControl or held kOther when no sleeping queue remains");
+    const int sets_after = fake.sets;
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == sets_after, "unadmitted kOther does not churn setThreads on subsequent idle refresh");
+  }
+}
+
+void test_sm8850_adpf_touch_refresh_and_api35() {
+  struct WorkDur {
+    int64_t start = 0, total = 0, cpu = 0, gpu = 0;
+  };
+  static std::vector<std::pair<void*, bool>> power_eff_calls;
+  static std::vector<WorkDur> report2_calls;
+  static int wd_created = 0, wd_released = 0;
+  static bool fail_report2 = false;
+  power_eff_calls.clear();
+  report2_calls.clear();
+  wd_created = wd_released = 0;
+  fail_report2 = false;
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {100, 101};
+  fake.guests = {{500, "SpringBoard"}};
+  auto seams = test_seams();
+  seams.prefer_power_efficiency = [](void* s, bool enabled) -> int {
+    power_eff_calls.push_back({s, enabled});
+    return 0;
+  };
+  seams.work_duration_create = []() -> void* { ++wd_created; return new WorkDur(); };
+  seams.work_duration_release = [](void* p) { ++wd_released; delete static_cast<WorkDur*>(p); };
+  seams.work_duration_set_start = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->start = v; };
+  seams.work_duration_set_total = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->total = v; };
+  seams.work_duration_set_cpu = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->cpu = v; };
+  seams.work_duration_set_gpu = [](void* p, int64_t v) { static_cast<WorkDur*>(p)->gpu = v; };
+  seams.report2 = [](void*, void* p) -> int {
+    if (fail_report2) return -1;
+    report2_calls.push_back(*static_cast<WorkDur*>(p));
+    return 0;
+  };
+
+  {
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500, true);
+    // Start at 120 Hz (8.33 ms -> 6.25 ms target).
+    hint.report(4000000, 8333332);
+    check(power_eff_calls.size() == 2 && !power_eff_calls[0].second && !power_eff_calls[1].second,
+          "setPreferPowerEfficiency(false) applied to both host and guest sessions");
+    check(report2_calls.size() == 2 &&
+              report2_calls[0].gpu == 0 && report2_calls[0].cpu == 4000000 &&
+              report2_calls[1].gpu == 0 && report2_calls[1].cpu == 4000000,
+          "reportActualWorkDuration2 reports CPU duration with GPU sentinel 0");
+    check(fake.reports.empty(), "legacy report skipped when report2 succeeds");
+
+    // Touch boost notifies immediately and throttles within 80 ms.
+    const size_t wi0 = fake.workload_increases.size();
+    hint.touch_boost();
+    check(fake.workload_increases.size() == wi0 + 2 &&
+              fake.workload_increases[wi0].cpu && fake.workload_increases[wi0].gpu &&
+              fake.workload_increases[wi0 + 1].cpu && !fake.workload_increases[wi0 + 1].gpu,
+          "touch_boost sends CPU+GPU on host and CPU-only on guest");
+    hint.touch_boost();
+    check(fake.workload_increases.size() == wi0 + 2, "touch_boost throttles within 80 ms");
+
+    // Refresh drop from 120 -> 60 Hz during a spike emits idroid-refresh-drop once per transition.
+    fake.workload_increases.clear();
+    fake.now += 16000000;
+    hint.report(20000000, 16666665);
+    check(fake.targets.size() == 2 && fake.targets[0] == 12499998 && fake.targets[1] == 12499998,
+          "both sessions immediately respect 60 Hz cap during spike");
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].name == "idroid-refresh-drop" &&
+              fake.workload_increases[1].name == "idroid-refresh-drop",
+          "refresh drop mid-spike notifies both sessions once");
+    fake.now += 16000000;
+    hint.report(20000000, 16666665);
+    check(fake.workload_increases.size() == 2,
+          "sustained 60 Hz cap does not repeat idroid-refresh-drop");
+
+    // Guest exit + recreate on 30 Hz display starts directly at 25 ms target.
+    fake.guests.clear();
+    fake.now += 5000000000LL;
+    hint.report(4000000, 8333332);
+    fake.guests[501] = "SpringBoard";
+    hint.add_guest(501, true);
+    fake.made_targets.clear();
+    hint.report(40000000, 33333332);
+    check(!fake.made_targets.empty() && fake.made_targets.back() == 24999999,
+          "recreated guest session starts at live 30 Hz target");
+
+    // Fallback to legacy report when report2 fails.
+    fail_report2 = true;
+    fake.now += 33000000;
+    hint.report(3000000, 33333332);
+    check(fake.reports.size() == 2, "legacy report runs when report2 fails");
+  }
+  check(wd_created == 1 && wd_released == 1, "AWorkDuration reused and released on destroy");
+  check(FrameHint::classify_comm("m2v-reaper") == FrameHint::ThreadKind::kVgpu,
+        "m2v-reaper classified as kVgpu");
+
+  // Urgent pending snapshot delivers new kVgpu thread before the 2 s refresh interval.
+  Fake u;
+  g = &u;
+  u.self = 100;
+  u.threads = {100, 101};
+  u.vgpu = {101};
+  FrameHint uh(seam_say, test_seams(), &u);
+  uh.report(4000000, 8333332, true, true);
+  u.now += 50000000;
+  uh.offer_threads({{100, "display-link-rx"}, {101, "rvg-control"}, {200, "m2v-reaper"}});
+  u.vgpu = {101, 200};
+  uh.report(4000000, 8333332, true, true);
+  check(u.sets == 1 && !u.set_to.empty() &&
+            std::find(u.set_to.back().begin(), u.set_to.back().end(), 200) != u.set_to.back().end(),
+        "urgent snapshot with new m2v-reaper updates session immediately");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2048,6 +2382,8 @@ int main() {
   test_snapshot_filters_exited_threads();
   test_guest_reprunes_on_transient_exit();
   test_live_proc_drops_vanished_host_tid();
+  test_no_import_workers_and_fresh_other_priority();
+  test_sm8850_adpf_touch_refresh_and_api35();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

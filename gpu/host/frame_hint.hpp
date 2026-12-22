@@ -30,19 +30,21 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU, display-reader, and GPU driver event
-// threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
-// `rvg-helper`, `rvg-surfaces-*`, `ImageReader-*`, `mali-event-hand`), then the host's own
+// `gpu-service`, `display-link`), then frame-critical vGPU, completion-handoff, staged-copy,
+// display-reader, and GPU driver event threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`,
+// `reims-vgpu.rt-h`, `rvg-queue-*`, `rvg-lane-*`, `rvg-helper`, `rvg-surfaces-*`, `rvg-views-*`,
+// `rvg-into-pages-`, `reims-vgpu.page`, `ImageReader-*`, `mali-event-hand`), then the host's own
 // threads, then the library's background workers (its shader compile pool and age timers): under
 // a cap of five or six neither early-TID vGPU/driver threads nor workers displace core frame
 // threads. Within `kVgpu`, sleeping daemon `rvg-queue-*` threads from boot can outnumber the
-// remaining slots of a 31-thread session and carry lower TIDs than late foreground `rvg-lane-*`
-// and `rvg-ring0-*` workers: rank active `kVgpu` threads (by `/proc/self/task/<tid>/stat`
+// remaining slots of a 31-thread session and carry lower TIDs than late foreground `rvg-lane-*`,
+// `rvg-ring0-*`, `reims-vgpu.rt-h`, `rvg-into-pages-`, `reims-vgpu.page`, or replacement
+// `ImageReader-*` workers: rank active `kVgpu` threads (by `/proc/self/task/<tid>/stat`
 // `utime + stime` delta, with hysteresis against single-tick rollover) ahead of held and freshly
-// spawned `rvg-control`/`rvg-refresh`/`rvg-ring0-*` and `rvg-lane-*` workers, then held idle
-// `kVgpu` members ahead of remaining unheld idle threads (with shared support, display-reader,
-// and driver-event threads ahead of sleeping `rvg-queue-*` threads) so `setThreads` does not
-// ping-pong when rendering pauses.
+// spawned `rvg-control`/`rvg-refresh`/`rvg-ring0-*`/`reims-vgpu.rt-h` and `rvg-lane-*` workers,
+// then held and freshly spawned support, staged-copy, display-reader, and driver-event threads
+// ahead of held sleeping `rvg-queue-*` threads, and finally remaining unheld idle threads so
+// `setThreads` does not ping-pong when rendering pauses.
 //
 // iOS's own threads carry the frame too, and on a phone's slower cores they are most of its time:
 // the compositor's render thread, and the main thread of the app the screen shows (SpringBoard
@@ -117,6 +119,11 @@ class FrameHint {
   using CreateSession = void* (*)(void* manager, const int32_t* tids, size_t size, int64_t target_ns);
   using UpdateTarget = int (*)(void* session, int64_t target_ns);
   using ReportActual = int (*)(void* session, int64_t actual_ns);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using PreferPowerEfficiency = int (*)(void* session, bool enabled);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void*);
+  using WorkDurationSetNs = void (*)(void*, int64_t);
   using CloseSession = void (*)(void* session);
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
@@ -164,8 +171,10 @@ class FrameHint {
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
         matches_worker(comm, "rvg-lane", 8) || matches_worker(comm, "rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
-        strncmp(comm, "mali-event-hand", 15) == 0)
+        strncmp(comm, "rvg-surfaces-", 13) == 0 || matches_indexed(comm, "rvg-views-", 10) ||
+        strncmp(comm, "rvg-into-pages-", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.page", 15) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "mali-event-hand", 15) == 0 || strncmp(comm, "m2v-reaper", 10) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -175,7 +184,7 @@ class FrameHint {
   static VgpuRole classify_vgpu_role(const char* comm) {
     if (!comm) return VgpuRole::kOther;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
-        strncmp(comm, "rvg-ring0-", 10) == 0)
+        strncmp(comm, "rvg-ring0-", 10) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0)
       return VgpuRole::kControl;
     if (matches_worker(comm, "rvg-lane", 8)) return VgpuRole::kLane;
     if (matches_worker(comm, "rvg-queue", 9)) return VgpuRole::kQueue;
@@ -252,6 +261,14 @@ class FrameHint {
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
+    ReportActual2 report2 = nullptr;
+    PreferPowerEfficiency prefer_power_efficiency = nullptr;
+    WorkDurationCreate work_duration_create = nullptr;
+    WorkDurationRelease work_duration_release = nullptr;
+    WorkDurationSetNs work_duration_set_start = nullptr;
+    WorkDurationSetNs work_duration_set_total = nullptr;
+    WorkDurationSetNs work_duration_set_cpu = nullptr;
+    WorkDurationSetNs work_duration_set_gpu = nullptr;
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
@@ -272,6 +289,10 @@ class FrameHint {
     loaded_ = true;
   }
 
+  ~FrameHint() {
+    if (work_duration_ && seams_.work_duration_release) seams_.work_duration_release(work_duration_);
+  }
+
   // The placement scan has already read every comm. Pass its result to the
   // reporting thread, which owns the session and knows its own priority in it.
   // Queue creation must not wait for an Android hint call.
@@ -280,7 +301,19 @@ class FrameHint {
     std::sort(threads.begin(), threads.end(), [](const Thread& a, const Thread& b) { return a.tid < b.tid; });
     std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
     if (!hold) return;
+    bool urgent = false;
+    if (!all_.empty()) {
+      for (const Thread& t : threads) {
+        if (std::binary_search(all_.begin(), all_.end(), t.tid)) continue;
+        const ThreadKind k = classify_comm(t.comm.c_str());
+        if (k == ThreadKind::kWindow || k == ThreadKind::kFrame || k == ThreadKind::kVgpu) {
+          urgent = true;
+          break;
+        }
+      }
+    }
     pending_at_ = seams_.now();
+    pending_urgent_ = urgent;
     pending_.swap(threads);
   }
 
@@ -298,12 +331,17 @@ class FrameHint {
     // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
     // on Android PowerHAL implementations that anchor session target on create.
     initial_target_ns_ = effective_target;
-    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
+    const bool fresh_pending =
+        placement_scans && pending_at_ > threads_at_ && now - pending_at_ <= 500000000;
+    if (threads_at_ < 0 || (fresh_pending && pending_urgent_) || now - threads_at_ >= kThreadRefreshNs) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
+      // When a fresh placement scan introduces a new render/vGPU worker, consume it
+      // on the next frame instead of waiting 2 s.
       if (!placement_scans || threads_at_ < 0)
         update_threads(now, seams_.threads(), nullptr);
-      else if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) {
+      else if (fresh_pending) {
+        pending_urgent_ = false;
         // Drop threads that exited after the placement scan before handing the snapshot to ADPF.
         if (seams_.thread_alive) {
           const int32_t self = seams_.self();
@@ -334,6 +372,12 @@ class FrameHint {
       }
     }
     if (!session_ && !guest_session_) return;
+    // Always apply the physical display cap immediately on both sessions so thermal,
+    // battery-saver, and power policies are respected (kernel/display_link.h). If a frame is
+    // already over budget when transitioning to a slower refresh rate, emit a single one-shot
+    // workload-increase hint per refresh drop instead of holding a stale faster target.
+    const bool refresh_dropped = last_period_ns_ > 0 && period_ns > last_period_ns_;
+    last_period_ns_ = period_ns;
     if (session_ && effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     if (guest_session_ && effective_target != guest_target_ns_ &&
@@ -348,17 +392,21 @@ class FrameHint {
     const bool active = active_interval(gap);
     const bool resume = gap > kIdleGapNs ||
         (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+    const bool refresh_drop_spike = refresh_dropped && actual_ns > period_ns;
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    auto send = [&](void* session, int64_t duration) {
+    const int64_t start_ns = now > actual_ns ? now - actual_ns : 1;
+    auto send = [&](void* session, bool gpu, int64_t duration) {
       if (!session) return 0;
       if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      return seams_.report(session, duration);
+        seams_.notify_workload_increase(session, true, gpu, "idroid-resume");
+      else if (refresh_drop_spike && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session, true, gpu, "idroid-refresh-drop");
+      return report_session(session, start_ns, duration);
     };
     int64_t guest_ns = reported_ns;
     if (guest_session_ && seams_.guest_runtime) {
@@ -370,9 +418,31 @@ class FrameHint {
         if (cpu > reported_ns) ++guest_bounds_;
       }
     }
-    send(session_, reported_ns);
-    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
+    send(session_, true, reported_ns);
+    if (send(guest_session_, false, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
+  }
+
+  // Finger down on the panel: wake Android's PowerHAL before the guest lays out frame 1 so
+  // prime cores and GPU clocks ramp immediately instead of waiting for a stalled frame.
+  void touch_boost() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || !loaded_ || (!session_ && !guest_session_)) return;
+    const int64_t now = seams_.now();
+    if (last_touch_boost_at_ >= 0 && now - last_touch_boost_at_ < kTouchBoostMinGapNs) return;
+    last_touch_boost_at_ = now;
+    const int64_t boost_ns = (target_ns_ > 0 ? target_ns_ : (kSecondNs / 120) * 3 / 4) * 2;
+    const int64_t start_ns = now > boost_ns ? now - boost_ns : 1;
+    if (session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session_, true, true, "idroid-touch");
+      report_session(session_, start_ns, boost_ns);
+    }
+    if (guest_session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(guest_session_, true, false, "idroid-touch");
+      report_session(guest_session_, start_ns, boost_ns);
+    }
   }
 
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
@@ -417,6 +487,7 @@ class FrameHint {
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int64_t kTouchBoostMinGapNs = 80000000;  // 80 ms throttle for touch boosts
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
   // within the 128-byte (32-id) vendor field.
@@ -433,6 +504,17 @@ class FrameHint {
   static bool matches_worker(const char* comm, const char* prefix, size_t length) {
     return strncmp(comm, prefix, length) == 0 &&
            (comm[length] == '-' || comm[length] == '\n' || comm[length] == '\0');
+  }
+
+  // Matches `<prefix><digits>` (with optional trailing newline from /proc/.../comm), distinguishing
+  // indexed worker threads like `rvg-views-0` from background siblings like `rvg-views-age` and
+  // `rvg-views-let-g`.
+  static bool matches_indexed(const char* comm, const char* prefix, size_t length) {
+    if (strncmp(comm, prefix, length) != 0) return false;
+    const char* p = comm + length;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') ++p;
+    return *p == '\0' || *p == '\n';
   }
 
   // What a test leaves out: the platform's own.
@@ -485,12 +567,15 @@ class FrameHint {
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
-  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, and surface threads
-  // (shortened on Linux to `rvg-*` inside `thread_times.rs`), the `AImageReader` output listener
-  // (`ImageReader-*`), and the Mali CSF event handler (`mali-event-hand`, spawned internally by
-  // `libGLES_mali.so` during `vkCreateDevice`) form their own tier below core frame threads so
-  // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
-  // `reims-vgpu*` threads are background workers.
+  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, surface, views, and
+  // staged-copy (`rvg-into-pages-`) threads (shortened on Linux to `rvg-*` inside
+  // `thread_times.rs`), the completion-handoff queue (`reims-vgpu.rt-h`, truncated from
+  // `reims-vgpu.rt-handed-on`), the parallel page-copy pool (`reims-vgpu.page`, truncated from
+  // `reims-vgpu.page-copy.*`), the `AImageReader` output listener (`ImageReader-*`), and the
+  // Mali CSF event handler (`mali-event-hand`, spawned internally by `libGLES_mali.so` during
+  // `vkCreateDevice`) form their own tier below core frame threads so early TIDs cannot evict
+  // them on capped devices; the rest of the library's `rvg-*` / `reims-vgpu*` threads are
+  // background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
@@ -520,6 +605,23 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35.
+    seams_.prefer_power_efficiency = reinterpret_cast<PreferPowerEfficiency>(
+        dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"));
+    seams_.report2 =
+        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.work_duration_create =
+        reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release =
+        reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    seams_.work_duration_set_gpu = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -658,9 +760,11 @@ class FrameHint {
   // thread reporting the frame, the window thread that draws it, the core translation/display
   // threads, the frame-critical vGPU, display-reader, and driver-event threads, then the host's
   // other threads. Within kVgpu, rank recently active workers (with hysteresis), then held
-  // foreground control/ring0 and lane threads, then freshly arrived 0-tick control/ring0 and
-  // lane threads, then held idle support/display-reader/driver-event and queue workers, and
-  // finally remaining unheld idle threads by role and TID.
+  // foreground control/ring0/handoff and lane threads, then freshly arrived 0-tick
+  // control/ring0/handoff and lane threads, then held support/staged-copy/display-reader/
+  // driver-event threads, then freshly arrived 0-tick support/staged-copy/display-reader/
+  // driver-event threads, then held sleeping queue workers, and finally remaining unheld idle
+  // threads by role and TID.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     struct VgpuCandidate {
       int32_t tid;
@@ -704,8 +808,10 @@ class FrameHint {
         if (c.active) return 0;
         if (c.held && fg) return 1;
         if (c.fresh && fg) return 2;
-        if (c.held) return 3;
-        return 4;
+        if (c.held && c.role != VgpuRole::kQueue) return 3;
+        if (c.fresh && c.role != VgpuRole::kQueue) return 4;
+        if (c.held) return 5;
+        return 6;
       };
       const int ba = band(a), bb = band(b);
       if (ba != bb) return ba < bb;
@@ -722,6 +828,24 @@ class FrameHint {
     return chosen;
   }
 
+  // Reports actual work duration via API 35+ reportActualWorkDuration2 when available.
+  // GPU execution time is not measured separately here, so actualGpuDurationNanos is left 0
+  // (NDK's unmeasured sentinel) and predictive GPU boosts use notifyWorkloadIncrease instead.
+  int report_session(void* session, int64_t start_ns, int64_t reported_ns) {
+    if (seams_.report2 && seams_.work_duration_create && seams_.work_duration_set_start &&
+        seams_.work_duration_set_total && seams_.work_duration_set_cpu && seams_.work_duration_set_gpu) {
+      if (!work_duration_) work_duration_ = seams_.work_duration_create();
+      if (work_duration_) {
+        seams_.work_duration_set_start(work_duration_, start_ns > 0 ? start_ns : 1);
+        seams_.work_duration_set_total(work_duration_, reported_ns);
+        seams_.work_duration_set_cpu(work_duration_, reported_ns);
+        seams_.work_duration_set_gpu(work_duration_, 0);
+        if (seams_.report2(session, work_duration_) == 0) return 0;
+      }
+    }
+    return seams_.report(session, reported_ns);
+  }
+
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
     count = std::min(count, want.size());
@@ -730,9 +854,11 @@ class FrameHint {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
       const int64_t create_target =
-          target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
+          initial_target_ns_ ? initial_target_ns_ : (target_ns_ ? target_ns_ : kSecondNs / 60);
       session_ = seams_.create(manager_, want.data(), count, create_target);
       if (!session_) return false;
+      target_ns_ = create_target;
+      if (seams_.prefer_power_efficiency) seams_.prefer_power_efficiency(session_, false);
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -794,8 +920,7 @@ class FrameHint {
         for (const ClassifiedThread& e : classified) {
           if (e.kind != ThreadKind::kVgpu || std::binary_search(tids_.begin(), tids_.end(), e.tid))
             continue;
-          if (e.tick_delta >= kPromoteTickDelta ||
-              (e.fresh_vgpu && (e.role == VgpuRole::kControl || e.role == VgpuRole::kLane)))
+          if (e.tick_delta >= kPromoteTickDelta || (e.fresh_vgpu && e.role != VgpuRole::kQueue))
             promoted_vgpu.push_back(e.tid);
         }
         if (promoted_vgpu.empty()) return;
@@ -938,15 +1063,16 @@ class FrameHint {
     if (guest_session_ && seams_.set_threads) {
       if (seams_.set_threads(guest_session_, take.data(), take.size()) != 0) return false;
     } else {
-      const int64_t target = guest_target_ns_     ? guest_target_ns_
-                             : target_ns_         ? target_ns_
-                             : initial_target_ns_ ? initial_target_ns_
-                                                  : kSecondNs / 60;
+      const int64_t target = initial_target_ns_ ? initial_target_ns_
+                             : guest_target_ns_ ? guest_target_ns_
+                             : target_ns_       ? target_ns_
+                                                : kSecondNs / 60;
       void* session = seams_.create(manager_, take.data(), take.size(), target);
       if (!session) return false;
+      if (seams_.prefer_power_efficiency) seams_.prefer_power_efficiency(session, false);
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = session;
-      guest_target_ns_ = guest_target_ns_ ? guest_target_ns_ : target_ns_;
+      guest_target_ns_ = target;
     }
     guest_tids_ = std::move(take);
     guest_refused_ = false;
@@ -973,6 +1099,7 @@ class FrameHint {
     if (ranked.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
+      guest_target_ns_ = 0;
       guest_tids_.clear();
       return;
     }
@@ -994,6 +1121,7 @@ class FrameHint {
       if (ranked.empty()) {
         if (guest_session_) seams_.close(guest_session_);
         guest_session_ = nullptr;
+        guest_target_ns_ = 0;
         guest_tids_.clear();
         return;
       }
@@ -1060,6 +1188,7 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   struct Guest {
     int32_t tid;
@@ -1081,11 +1210,14 @@ class FrameHint {
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
+  bool pending_urgent_ = false;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t last_touch_boost_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
+  int64_t last_period_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;
   size_t timed_out_ = 0;

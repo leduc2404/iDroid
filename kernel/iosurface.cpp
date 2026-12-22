@@ -94,6 +94,7 @@ struct Table {
   // get out of sync if a process dies. Only the allocation hint reads
   // outside the lock.
   uint32_t cursor;
+  uint16_t id_hint[kMaxSurfaces * 2];  // verified O(1) slot hint indexed by id; linear fallback on miss
   std::atomic<uint64_t> retiring[kMaxSurfaces / 64];
   KvStripe kv_locks[kKvLockStripes];
 };
@@ -494,8 +495,19 @@ bool pending_retirement() {
 }
 
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && s.id == id && !retiring(s)) return &s;
+  const uint32_t idx = id & (kMaxSurfaces * 2 - 1);
+  const uint16_t hint = g->id_hint[idx];
+  if (hint < kMaxSurfaces) {
+    Surface& hs = g->s[hint];
+    if (hs.used && hs.id == id && !retiring(hs)) return &hs;
+  }
+  for (size_t i = 0; i < kMaxSurfaces; ++i) {
+    Surface& s = g->s[i];
+    if (s.used && s.id == id && !retiring(s)) {
+      g->id_hint[idx] = static_cast<uint16_t>(i);
+      return &s;
+    }
+  }
   return nullptr;
 }
 
