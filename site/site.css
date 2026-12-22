@@ -96,7 +96,8 @@ h1 em { font-style: normal; color: var(--green); }
 .pick button[aria-pressed="true"] { color: var(--green); border-color: var(--green); }
 .sysname:focus-visible, .pick button:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; border-radius: 10px; }
 .picked { display: block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0 0 22px; color: var(--muted); font-size: 15px; }
-.sys { scroll-margin-top: 84px; }
+/* What a link leads to stays clear of the bar at the top. */
+.sys, .page h2[id] { scroll-margin-top: 84px; }
 .lede { font-size: 20px; color: var(--muted); max-width: 34em; margin: 0 0 32px; }
 .lede b { color: var(--text); font-weight: 650; font-size: 1.15em; line-height: 2; }
 .cta { display: flex; flex-wrap: wrap; gap: 12px; }

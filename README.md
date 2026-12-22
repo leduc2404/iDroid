@@ -136,9 +136,10 @@ The in-app setup guide checks your device automatically. See
    - **Get firmware:** downloads the required firmware (~11 GB for iOS, resumable) from
      Apple's servers, or lets you pick a firmware file already on your phone.
    - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot.** The first boot takes a few minutes at the Apple logo, like setting up a
+3. **Boot.** The first boot of iOS takes a few minutes at the Apple logo, like setting up a
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+   (there is no lock screen, and the side button does not lock). macOS starts at its login
+   window instead: sign in as `darwin` with the password `darwin`.
 4. **Add another system** (optional) in **Settings → Device**, and switch between the
    installed ones there. Switching shuts down the one that is running.
 

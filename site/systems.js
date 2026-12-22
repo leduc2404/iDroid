@@ -29,7 +29,7 @@
   if (still) return;
   timer = setInterval(function () {
     // Not while the reader is about to choose, or is not looking.
-    if (document.hidden || pick.matches(":hover, :focus-within") || name.matches(":hover, :focus")) return;
+    if (document.hidden || [name, pick, picked].some(function (e) { return e.matches(":hover, :focus, :focus-within"); })) return;
     show(at + 1);
     if (at === 0) clearInterval(timer);
   }, 2200);
