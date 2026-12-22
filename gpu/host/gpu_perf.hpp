@@ -198,11 +198,20 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
     plan.why = line;
     return plan;
   }
-  // Hardware topology floor: chips built with fewer than four performance cores (such as 2P+6E
-  // or 3P+5E layouts) stay unpinned so frame threads do not contend on two or three fast cores.
+  // Hardware topology floor: chips built with fewer than four performance cores (such as 2P+6E,
+  // 3P+5E, or all-big Prime+Perf like 2x 4.6 GHz + 6x 3.6 GHz) stay unpinned so frame threads
+  // do not contend on two or three fast cores (and can spread across all high-perf cores).
   if (hw_p_set.size() < 4) {
-    snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)",
-             hw_p_set.size(), hw_cpus.size());
+    if (hw_min_khz >= 3000000 &&
+        static_cast<uint64_t>(hw_max_khz) * 2 <= static_cast<uint64_t>(hw_min_khz) * 3) {
+      snprintf(line, sizeof line,
+               "none (all-big Prime+Perf: %zu prime + %zu perf of %zu CPUs, %ld to %ld MHz)",
+               hw_p_set.size(), hw_cpus.size() - hw_p_set.size(), hw_cpus.size(),
+               hw_min_khz / 1000, hw_max_khz / 1000);
+    } else {
+      snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)",
+               hw_p_set.size(), hw_cpus.size());
+    }
     plan.why = line;
     return plan;
   }
@@ -394,7 +403,10 @@ class GpuPerf {
     return false;
   }
 
-  static constexpr int kCompileNice = 4;
+  // Lower than normal/UI/frame threads (-8..-4..0) so shader compilation never preempts
+  // active frames, without pushing compile workers into background-only EAS throttling
+  // during cold/warm app launches where frames wait on first-use pipelines.
+  static constexpr int kCompileNice = 1;
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.

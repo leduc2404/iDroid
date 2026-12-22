@@ -41,8 +41,9 @@ inline void end() {
 }
 
 inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set_t* fast) {
-  if (!info.heterogeneous) return false;
-  CPU_AND(fast, &allowed, &info.p_mask);
+  if (!info.heterogeneous && !info.all_big) return false;
+  const cpu_set_t& target = info.all_big ? info.prime_mask : info.p_mask;
+  CPU_AND(fast, &allowed, &target);
   return CPU_COUNT(fast) >= 2 && !CPU_EQUAL(fast, &allowed);
 }
 

@@ -299,6 +299,15 @@ final class Kernel {
                 cmd.add("--dynamic-island");
                 cmd.add(islandMode);
             }
+            if (!cpuDisplay && !extra.contains("--home-cores")) {
+                cmd.add("--home-cores");
+            }
+            if (!cpuDisplay && Build.VERSION.SDK_INT >= 33
+                    && !extra.contains("--adaptive-phase")
+                    && !extra.contains("--no-frame-pace")
+                    && !extra.contains("--glass-lead")) {
+                cmd.add("--adaptive-phase");
+            }
         }
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
