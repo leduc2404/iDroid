@@ -298,6 +298,21 @@ jobs:
           [ ! -f "$A/daemons-mac/idroid-dns" ] || cp "$A/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
           [ ! -f "$A/daemons-mac/idroid-mac-input" ] || cp "$A/daemons-mac/idroid-mac-input" build/guest-installer/idroid-mac-input
           [ ! -d "$A/share/Payload" ] || cp -R "$A/share/Payload" build/guest-installer/share/
+          # Reuse untouched Turnip/PanVK/libadrenotools driver libraries when the driver sources
+          # are unchanged (avoids rebuilding Mesa and protects forks from gitlab.freedesktop.org outages).
+          if [ "${{ steps.driver.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p build/gpu/driver
+            unzip -q -j "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" \
+              lib/arm64-v8a/libfile_redirect_hook.so \
+              lib/arm64-v8a/libgsl_alloc_hook.so \
+              lib/arm64-v8a/libhook_impl.so \
+              lib/arm64-v8a/libidroid_vulkan.so \
+              lib/arm64-v8a/libmain_hook.so \
+              lib/arm64-v8a/libvulkan_freedreno.so \
+              lib/arm64-v8a/libvulkan_panfrost.so \
+              -d build/gpu/driver
+            sed -n '/^== Mesa /,$p' "$A/NOTICES.txt" > build/gpu/driver/LICENSES.txt
+          fi
           rm -rf "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
 
       - name: GPU library
@@ -326,7 +341,7 @@ jobs:
         run: scripts/build-gpu.sh host
 
       - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
-        if: steps.driver.outputs.cache-hit != 'true'
+        if: steps.driver.outputs.cache-hit != 'true' && github.repository == 'tiann/iDroid'
         run: |
           scripts/gpu-sources.sh libadrenotools mesa panvk
           sudo apt-get update -q
