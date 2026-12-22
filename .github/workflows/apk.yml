@@ -276,7 +276,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
           curl -fsSL -o "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" \
             https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-          echo "324a9294064b00c4a1e62afd220e2fa281dfb55930560412e897817e9f6b628f  $RUNNER_TEMP/upstream-apk/iDroid-beta.apk" | sha256sum -c -
+          echo "f6e5e173c630cc5269b39f7f78aa49a18b9b0a04f61ae7658ae39f9ca70bb625  $RUNNER_TEMP/upstream-apk/iDroid-beta.apk" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" 'assets/*' -d "$RUNNER_TEMP/upstream-assets"
           A="$RUNNER_TEMP/upstream-assets/assets"
           mkdir -p build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
