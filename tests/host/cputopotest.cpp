@@ -192,8 +192,9 @@ int main() {
     check(!all_big.heterogeneous && all_big.all_big && all_big.p_cpus == 8 && all_big.e_cpus == 0,
           "SM8850 2+6 Prime+Perf classifies as all-big (8 P to iOS)");
     check(has_exact_cpus(all_big.prime_mask, {6, 7}) &&
+              has_exact_cpus(all_big.perf_mask, {0, 1, 2, 3, 4, 5}) &&
               cpu_topo::fast_boost_cpu_count(all_big) == 2,
-          "SM8850 preserves prime_mask {6, 7} for --home-cores");
+          "SM8850 preserves prime_mask {6, 7} and perf_mask {0-5} for boosts and affinity");
     cpu_set_t fast{}, allowed = all_big.all_mask;
     check(home_cores::choose(all_big, allowed, &fast) && has_exact_cpus(fast, {6, 7}),
           "Home first frame uses both allowed faster Prime cores on all-big SoC");
@@ -209,6 +210,41 @@ int main() {
     check(cpu_topo::qos_max_parallelism(all_big, 0, 0x6) == -2 &&
               cpu_topo::qos_max_parallelism(all_big, 0, 0x7) == -2,
           "SM8850 all-big realtime cluster-shared returns ENOTSUP (-2)");
+
+    // Heuristic boundary tests: 3.0 GHz minimum, 1.5x ratio cap, and 4-core prime cutoff.
+    const cpu_topo::Policy p_below_3ghz[] = {
+        make_policy(2999000, "0-5"),
+        make_policy(4000000, "6-7"),
+    };
+    const cpu_topo::Info r_below_3ghz = cpu_topo::classify(8, p_below_3ghz, 2);
+    check(r_below_3ghz.heterogeneous && !r_below_3ghz.all_big && r_below_3ghz.p_cpus == 2,
+          "slowest cluster below 3.0 GHz stays heterogeneous");
+
+    const cpu_topo::Policy p_exact_bound[] = {
+        make_policy(3000000, "0-5"),
+        make_policy(4500000, "6-7"),
+    };
+    const cpu_topo::Info r_exact_bound = cpu_topo::classify(8, p_exact_bound, 2);
+    check(!r_exact_bound.heterogeneous && r_exact_bound.all_big && r_exact_bound.p_cpus == 8 &&
+              has_exact_cpus(r_exact_bound.prime_mask, {6, 7}) &&
+              has_exact_cpus(r_exact_bound.perf_mask, {0, 1, 2, 3, 4, 5}),
+          "exact 3.0 GHz and 1.5x ratio classifies as all-big");
+
+    const cpu_topo::Policy p_over_ratio[] = {
+        make_policy(3000000, "0-5"),
+        make_policy(4501000, "6-7"),
+    };
+    const cpu_topo::Info r_over_ratio = cpu_topo::classify(8, p_over_ratio, 2);
+    check(r_over_ratio.heterogeneous && !r_over_ratio.all_big && r_over_ratio.p_cpus == 2,
+          "ratio above 1.5x stays heterogeneous");
+
+    const cpu_topo::Policy p_4_prime[] = {
+        make_policy(3000000, "0-3"),
+        make_policy(4000000, "4-7"),
+    };
+    const cpu_topo::Info r_4_prime = cpu_topo::classify(8, p_4_prime, 2);
+    check(r_4_prime.heterogeneous && !r_4_prime.all_big && r_4_prime.p_cpus == 4,
+          "4-core fast cluster stays heterogeneous");
 
     // Traditional 2P + 6E layout (1.8 GHz E + 3.0 GHz P) stays heterogeneous.
     const cpu_topo::Policy p26_e[] = {

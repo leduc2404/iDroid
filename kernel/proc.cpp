@@ -558,10 +558,12 @@ void exec_affinity(const char* path) {
   static cpu_set_t original;
   static const cpu_set_t* active;
   const auto& topo = cpu_topo::info();
-  if (!topo.heterogeneous) return;
+  if (!topo.heterogeneous && !topo.all_big) return;
   const cpu_set_t* selected = nullptr;
-  if (g_p_core_programs && program_matches(path, g_p_core_programs)) selected = &topo.p_mask;
-  else if (g_e_core_programs && program_matches(path, g_e_core_programs)) selected = &topo.e_mask;
+  if (g_p_core_programs && program_matches(path, g_p_core_programs))
+    selected = topo.all_big ? &topo.prime_mask : &topo.p_mask;
+  else if (g_e_core_programs && program_matches(path, g_e_core_programs))
+    selected = topo.all_big ? &topo.perf_mask : &topo.e_mask;
   if (selected == active) return;
   // Keep the original mask across a switch between clusters, including a child
   // of a selected app that execs a program on the other cluster.

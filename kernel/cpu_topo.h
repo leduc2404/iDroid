@@ -32,6 +32,7 @@ struct Info {
   cpu_set_t p_mask;
   cpu_set_t e_mask;
   cpu_set_t prime_mask;
+  cpu_set_t perf_mask;
 };
 
 struct Policy {
@@ -129,6 +130,7 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
   CPU_ZERO(&out.p_mask);
   CPU_ZERO(&out.e_mask);
   CPU_ZERO(&out.prime_mask);
+  CPU_ZERO(&out.perf_mask);
   for (int i = 0; i < ncpu; ++i) CPU_SET(i, &out.all_mask);
 
   if (!policies || npol <= 0) return out;
@@ -208,6 +210,7 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
         static_cast<uint64_t>(max_khz) * 2 <= static_cast<uint64_t>(min_khz) * 3) {
       out.all_big = true;
       out.prime_mask = out.p_mask;
+      out.perf_mask = out.e_mask;
       CPU_ZERO(&out.p_mask);
       CPU_ZERO(&out.e_mask);
     } else {
