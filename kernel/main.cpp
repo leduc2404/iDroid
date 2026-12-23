@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
-  if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
+  if (home_placement && cpu_topo::fast_boost_cpu_count(cpu_topo::info()) >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();

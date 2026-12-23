@@ -24,9 +24,14 @@ struct Info {
   int p_cpus = 1;
   int e_cpus = 0;
   bool heterogeneous = false;
+  // High-frequency Prime+Perf layout (e.g. SM8750/SM8850: 2x 4.3-4.7 GHz + 6x 3.5-3.6 GHz)
+  // with no true low-IPC efficiency cluster: reported to iOS as one full-speed P cluster while
+  // prime_mask records the fastest cluster for targeted boosts such as --home-cores.
+  bool all_big = false;
   cpu_set_t all_mask;
   cpu_set_t p_mask;
   cpu_set_t e_mask;
+  cpu_set_t prime_mask;
 };
 
 struct Policy {
@@ -119,9 +124,11 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
   out.p_cpus = ncpu;
   out.e_cpus = 0;
   out.heterogeneous = false;
+  out.all_big = false;
   CPU_ZERO(&out.all_mask);
   CPU_ZERO(&out.p_mask);
   CPU_ZERO(&out.e_mask);
+  CPU_ZERO(&out.prime_mask);
   for (int i = 0; i < ncpu; ++i) CPU_SET(i, &out.all_mask);
 
   if (!policies || npol <= 0) return out;
@@ -193,14 +200,32 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
 
   const int pc = CPU_COUNT(&out.p_mask), ec = CPU_COUNT(&out.e_mask);
   if (!overlap && all_online_covered && seen_p && seen_e && pc + ec == ncpu) {
-    out.p_cpus = pc;
-    out.e_cpus = ec;
-    out.heterogeneous = true;
+    // Prime+Perf all-big layout (no efficiency cores): slowest cluster is >= 3.0 GHz and the
+    // frequency spread is at most 1.5x, with fewer than 4 prime cores. Keep all cores visible
+    // as performance cores to iOS so REALTIME parallelism and hw.perflevel0 are not capped at 2,
+    // while retaining prime_mask for targeted --home-cores boosts.
+    if (pc < 4 && min_khz >= 3000000 &&
+        static_cast<uint64_t>(max_khz) * 2 <= static_cast<uint64_t>(min_khz) * 3) {
+      out.all_big = true;
+      out.prime_mask = out.p_mask;
+      CPU_ZERO(&out.p_mask);
+      CPU_ZERO(&out.e_mask);
+    } else {
+      out.p_cpus = pc;
+      out.e_cpus = ec;
+      out.heterogeneous = true;
+    }
   } else {
     CPU_ZERO(&out.p_mask);
     CPU_ZERO(&out.e_mask);
   }
   return out;
+}
+
+inline int fast_boost_cpu_count(const Info& t) {
+  if (t.heterogeneous) return t.p_cpus;
+  if (t.all_big) return CPU_COUNT(&t.prime_mask);
+  return 0;
 }
 
 inline void init() {
@@ -288,6 +313,9 @@ inline void init() {
   g_info = classify(ncpu, policies, npol, online_count > 0 ? &online_mask : nullptr);
   if (g_info.heterogeneous) {
     logf("ikernel: cpu_topo: %d CPUs (%d P, %d E)", g_info.total, g_info.p_cpus, g_info.e_cpus);
+  } else if (g_info.all_big) {
+    logf("ikernel: cpu_topo: %d CPUs (all-big: %d prime + %d perf)", g_info.total,
+         CPU_COUNT(&g_info.prime_mask), g_info.total - CPU_COUNT(&g_info.prime_mask));
   } else {
     logf("ikernel: cpu_topo: %d CPUs (homogeneous)", g_info.total);
   }

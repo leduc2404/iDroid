@@ -183,20 +183,43 @@ int main() {
 
   // 9. qos_max_parallelism (BSDTHREAD_CTL_QOS_MAX_PARALLELISM)
   {
+    // Snapdragon 8 Elite Gen 5 (SM8850): 6x 3.63 GHz Oryon M + 2x 4.61 GHz Oryon L (all-big).
     const cpu_topo::Policy p26[] = {
         make_policy(3628800, "0-5"),
         make_policy(4608000, "6-7"),
     };
-    const cpu_topo::Info het = cpu_topo::classify(8, p26, 2);
-    cpu_set_t fast{}, allowed = het.all_mask;
-    check(home_cores::choose(het, allowed, &fast) && has_exact_cpus(fast, {6, 7}),
-          "Home first frame uses both allowed faster cores");
+    const cpu_topo::Info all_big = cpu_topo::classify(8, p26, 2);
+    check(!all_big.heterogeneous && all_big.all_big && all_big.p_cpus == 8 && all_big.e_cpus == 0,
+          "SM8850 2+6 Prime+Perf classifies as all-big (8 P to iOS)");
+    check(has_exact_cpus(all_big.prime_mask, {6, 7}) &&
+              cpu_topo::fast_boost_cpu_count(all_big) == 2,
+          "SM8850 preserves prime_mask {6, 7} for --home-cores");
+    cpu_set_t fast{}, allowed = all_big.all_mask;
+    check(home_cores::choose(all_big, allowed, &fast) && has_exact_cpus(fast, {6, 7}),
+          "Home first frame uses both allowed faster Prime cores on all-big SoC");
     CPU_CLR(6, &allowed);
-    check(!home_cores::choose(het, allowed, &fast), "never pin the Home thread to a single CPU");
-    check(!home_cores::choose(het, het.p_mask, &fast), "no affinity change when already confined");
+    check(!home_cores::choose(all_big, allowed, &fast), "never pin the Home thread to a single CPU");
+    check(!home_cores::choose(all_big, all_big.prime_mask, &fast), "no affinity change when already confined");
     check(!home_cores::remaining(0, UINT32_MAX) && !home_cores::remaining(4, 5) &&
               !home_cores::remaining(5, 5) && home_cores::remaining(5, UINT32_MAX) == 6,
           "Home placement deadline handles cancellation, expiration and wrap");
+    check(cpu_topo::qos_max_parallelism(all_big, 0, 0x3) == 8 &&
+              cpu_topo::qos_max_parallelism(all_big, 0, 0x2) == 8,
+          "SM8850 all-big realtime returns all 8 cores");
+    check(cpu_topo::qos_max_parallelism(all_big, 0, 0x6) == -2 &&
+              cpu_topo::qos_max_parallelism(all_big, 0, 0x7) == -2,
+          "SM8850 all-big realtime cluster-shared returns ENOTSUP (-2)");
+
+    // Traditional 2P + 6E layout (1.8 GHz E + 3.0 GHz P) stays heterogeneous.
+    const cpu_topo::Policy p26_e[] = {
+        make_policy(1800000, "0-5"),
+        make_policy(3000000, "6-7"),
+    };
+    const cpu_topo::Info het = cpu_topo::classify(8, p26_e, 2);
+    check(het.heterogeneous && !het.all_big && het.p_cpus == 2 && het.e_cpus == 6,
+          "low-freq 2P+6E stays heterogeneous (2 P / 6 E)");
+    check(home_cores::choose(het, het.all_mask, &fast) && has_exact_cpus(fast, {6, 7}),
+          "het 2P+6E Home first frame uses both allowed P cores");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x3) == 2,
           "het 2P+6E realtime returns p_cpus");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x2) == 2,
@@ -264,16 +287,16 @@ int main() {
               has_exact_cpus(r431_off.all_mask, {0, 1, 2, 3, 4, 5, 6, 7}),
           "3-cluster with offline prime CPU 7 preserves 4 P / 4 E and full masks");
 
-    // 2P + 6E layout (Snapdragon 8 Elite / Oryon) with one P-core offline
+    // 2 Prime + 6 Perf layout (Snapdragon 8 Elite / Oryon) with one Prime core offline
     const cpu_topo::Policy p26_off[] = {
         make_policy(3532800, "0-5"),
         make_policy(4320000, "6"),
     };
     const cpu_topo::Info r26_off = cpu_topo::classify(8, p26_off, 2, &online_0_6);
-    check(r26_off.total == 8 && r26_off.heterogeneous && r26_off.p_cpus == 2 &&
-              r26_off.e_cpus == 6 && has_exact_cpus(r26_off.e_mask, {0, 1, 2, 3, 4, 5}) &&
-              has_exact_cpus(r26_off.p_mask, {6, 7}),
-          "2+6 with offline CPU 7 preserves 2 P / 6 E");
+    check(r26_off.total == 8 && !r26_off.heterogeneous && r26_off.all_big &&
+              r26_off.p_cpus == 8 && r26_off.e_cpus == 0 &&
+              has_exact_cpus(r26_off.prime_mask, {6, 7}),
+          "2+6 Oryon with offline CPU 7 stays all-big (8 P) and preserves prime_mask {6, 7}");
 
     // 1+3+2+2 layout (Snapdragon 8 Gen 3 / SM8650: 2 E + 2 M + 3 B + 1 Prime)
     const cpu_topo::Policy p1322[] = {

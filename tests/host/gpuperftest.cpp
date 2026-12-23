@@ -1751,6 +1751,12 @@ int main() {
   test_restricted_cpuset_burst_caches_allowed();
   test_live_default_seams_placement();
   test_mt6899_no_import_worker_placement();
+  // All-big Prime+Perf (Snapdragon 8 Elite Gen 5 / SM8850: 6x 3.63 GHz + 2x 4.61 GHz).
+  const GpuPlan sm8850 = gpu_plan({{3628800, {0, 1, 2, 3, 4, 5}}, {4608000, {6, 7}}},
+                                  {0, 1, 2, 3, 4, 5, 6, 7});
+  check(!sm8850.has_p_cores &&
+            sm8850.why == "none (all-big Prime+Perf: 2 prime + 6 perf of 8 CPUs, 3628 to 4608 MHz)",
+        "SM8850 all-big Prime+Perf stays unpinned and logs clearly");
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }
