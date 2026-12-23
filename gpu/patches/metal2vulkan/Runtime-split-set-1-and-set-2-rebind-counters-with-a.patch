@@ -4,14 +4,14 @@ Date: Tue, 22 Dec 2026 19:59:12 +0700
 Subject: [PATCH] Runtime: split set-1 and set-2 rebind counters with
  acquire/release
 
-Separate Arrays::writes (set 1) from Arrays::plane_writes (set 2) so set-1 texture, storage, or sampler updates do not force redundant set-2 rebinds on Qualcomm's proprietary driver (and vice versa). Use Release/Acquire ordering instead of SeqCst for each monotonic counter, guard bind_planes' counter read behind Core::rebinds_arrays, and count sampler writes on the inline fast path of Arrays::write_samplers as well.
+Separate Arrays::writes (set 1) from Arrays::plane_writes (set 2) so set-1 texture, storage, or sampler updates do not force redundant set-2 rebinds on Qualcomm's proprietary driver (and vice versa). Use Release/Acquire ordering instead of SeqCst for each monotonic counter, and guard bind_planes' counter read behind Core::rebinds_arrays.
 
 Upstream-Status: Pending
 Signed-off-by: leduc2404 <led06276@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs  | 46 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/arrays.rs  | 45 +++++++++++++++++-----
  crates/metal2vulkan-runtime/src/command.rs | 35 +++++++++-------
- 2 files changed, 57 insertions(+), 24 deletions(-)
+ 2 files changed, 56 insertions(+), 24 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index 9fed6e7260113dfacad15e19177f308c22c68ecf..e8c211b911654d5c850ab977dcc5ae86e9835565 100644
@@ -88,14 +88,6 @@ index 9fed6e7260113dfacad15e19177f308c22c68ecf..e8c211b911654d5c850ab977dcc5ae86
      }
  
      /// For the device tests: how many `vkUpdateDescriptorSets` calls placements and vacatings of
-@@ -1678,6 +1704,7 @@ impl Arrays {
-             // SAFETY: the caller's contract; the bindings are update-after-bind and
-             // update-unused-while-pending, so elements of other owners may be written meanwhile.
-             unsafe { device.update_descriptor_sets(&writes[..changed.len()], &[]) };
-+            self.wrote();
-             return;
-         }
-         let infos: Vec<[vk::DescriptorImageInfo; 1]> = (changed.iter())
 @@ -1914,6 +1941,7 @@ impl Made {
              compare,
              fallback: self.fallback,

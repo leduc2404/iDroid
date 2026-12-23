@@ -30,15 +30,17 @@ and set 2 where a pipeline that reads it finds another (bind_planes, which
 a YCbCr load draw reaches before its pipeline's bind). Other devices bind
 once, as before.
 
+(Also counts inline sampler writes on the fast path of Arrays::write_samplers.)
+
 Upstream-Status: Pending
 Signed-off-by: girlyoulookthebest <36124063+girlyoulookthebest@users.noreply.github.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     | 25 ++++++++++-
+ crates/metal2vulkan-runtime/src/arrays.rs     | 26 ++++++++++-
  crates/metal2vulkan-runtime/src/command.rs    | 44 ++++++++++++++++---
  crates/metal2vulkan-runtime/src/device.rs     | 14 +++++-
  .../src/render_encoder.rs                     |  5 ++-
- 4 files changed, 79 insertions(+), 9 deletions(-)
+ 4 files changed, 80 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index d28a3c94858a20091b83dabf7e0611625db9edae..49b869d05855e02047d25cd8907b25f99c231f50 100644
@@ -113,6 +115,14 @@ index d28a3c94858a20091b83dabf7e0611625db9edae..49b869d05855e02047d25cd8907b25f9
          if let Some(bits) = &self.occupancy {
              let mut bits = lock(bits);
              for (i, &view) in views.iter().enumerate() {
+@@ -1657,6 +1677,7 @@ impl Arrays {
+             // SAFETY: the caller's contract; the bindings are update-after-bind and
+             // update-unused-while-pending, so elements of other owners may be written meanwhile.
+             unsafe { device.update_descriptor_sets(&writes[..changed.len()], &[]) };
++            self.wrote();
+             return;
+         }
+         let infos: Vec<[vk::DescriptorImageInfo; 1]> = (changed.iter())
 @@ -1678,6 +1699,7 @@ impl Arrays {
          // SAFETY: the caller's contract; the bindings are update-after-bind and
          // update-unused-while-pending, so elements of other owners may be written meanwhile.
