@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leduc2404 <led06276@gmail.com>
+Date: Tue, 22 Dec 2026 19:59:12 +0700
+Subject: [PATCH] Runtime: split set-1 and set-2 rebind counters with
+ acquire/release
+
+Separate Arrays::writes (set 1) from Arrays::plane_writes (set 2) so set-1 texture, storage, or sampler updates do not force redundant set-2 rebinds on Qualcomm's proprietary driver (and vice versa). Use Release/Acquire ordering instead of SeqCst for each monotonic counter, guard bind_planes' counter read behind Core::rebinds_arrays, and count sampler writes on the inline fast path of Arrays::write_samplers as well.
+
+Upstream-Status: Pending
+Signed-off-by: leduc2404 <led06276@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs  | 46 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/command.rs | 35 +++++++++-------
+ 2 files changed, 57 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 9fed6e7260113dfacad15e19177f308c22c68ecf..e8c211b911654d5c850ab977dcc5ae86e9835565 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -805,8 +805,11 @@ pub(crate) struct Arrays {
+     /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
+     fallback: Option<NullFallback>,
+     occupancy: Option<Mutex<Occupancy>>,
+-    /// How many times an element of set 1 or set 2 was written ([`Arrays::writes`]).
++    /// How many times an element of set 1 was written ([`Arrays::writes`]).
+     writes: AtomicU64,
++    /// How many times an element of set 2 (the second-plane array) was written
++    /// ([`Arrays::plane_writes`]).
++    plane_writes: AtomicU64,
+     pub(crate) grants: Mutex<Grants>,
+     /// The sampler each sampler array's element at each index holds, plain, comparison and
+     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
+@@ -875,18 +878,31 @@ impl Arrays {
+         self.set
+     }
+ 
+-    /// How many times an element of set 1 or set 2 was written. A command buffer on a device
+-    /// that does not show a bound set's later writes to its commands (`Core::rebinds_arrays`)
+-    /// keeps the count its bind of the sets saw, and binds them again before a draw or a dispatch
+-    /// that finds another: every write counts after its `vkUpdateDescriptorSets` returned, so a
++    /// How many times an element of set 1 was written. A command buffer on a device that does not
++    /// show a bound set's later writes to its commands (`Core::rebinds_arrays`) keeps the count
++    /// its bind of set 1 saw, and binds set 1 again before a draw or a dispatch that finds
++    /// another: every write counts after its `vkUpdateDescriptorSets` returned with `Release`
++    /// ordering, and reading with `Acquire` orders the check before the bind is recorded, so a
+     /// command recorded once a texture, a sampler or a level run is made finds its write counted.
+     pub(crate) fn writes(&self) -> u64 {
+-        self.writes.load(Ordering::SeqCst)
++        self.writes.load(Ordering::Acquire)
+     }
+ 
+-    /// An element of set 1 or set 2 was written ([`writes`](Self::writes)).
++    /// How many times an element of set 2 (the second-plane array) was written, tracked
++    /// separately from [`writes`](Self::writes) so set-1 updates do not force redundant set-2
++    /// rebinds on Qualcomm's proprietary driver (`Core::rebinds_arrays`).
++    pub(crate) fn plane_writes(&self) -> u64 {
++        self.plane_writes.load(Ordering::Acquire)
++    }
++
++    /// An element of set 1 was written ([`writes`](Self::writes)).
+     fn wrote(&self) {
+-        self.writes.fetch_add(1, Ordering::SeqCst);
++        self.writes.fetch_add(1, Ordering::Release);
++    }
++
++    /// An element of set 2 was written ([`plane_writes`](Self::plane_writes)).
++    fn wrote_plane(&self) {
++        self.plane_writes.fetch_add(1, Ordering::Release);
+     }
+ 
+     /// The set layouts of every pipeline: set 0, then set 1.
+@@ -1304,7 +1320,17 @@ impl Arrays {
+         // element written is the index's owner's alone. Where null descriptors are unavailable
+         // each null slot uses the arrays' fallback view.
+         unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
+-        self.wrote();
++        if named[0].is_some()
++            || named[1].is_some()
++            || named[2].is_some()
++            || named[4].is_some()
++            || named[5].is_some()
++        {
++            self.wrote();
++        }
++        if named[3].is_some() {
++            self.wrote_plane();
++        }
+     }
+ 
+     /// For the device tests: how many `vkUpdateDescriptorSets` calls placements and vacatings of
+@@ -1678,6 +1704,7 @@ impl Arrays {
+             // SAFETY: the caller's contract; the bindings are update-after-bind and
+             // update-unused-while-pending, so elements of other owners may be written meanwhile.
+             unsafe { device.update_descriptor_sets(&writes[..changed.len()], &[]) };
++            self.wrote();
+             return;
+         }
+         let infos: Vec<[vk::DescriptorImageInfo; 1]> = (changed.iter())
+@@ -1914,6 +1941,7 @@ impl Made {
+             compare,
+             fallback: self.fallback,
+             writes: AtomicU64::new(0),
++            plane_writes: AtomicU64::new(0),
+             fetch_elements,
+             grants: Mutex::new(grants),
+             samplers: Mutex::new(
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 445e94df0bed2c4c4feb32955c0e000b2e590f45..15f3591a779e59d3810539fc12b9f910584278a8 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -366,13 +366,13 @@ pub(crate) struct Building {
+     /// Whether the current segment's command buffer has set 2, the second-plane array, bound at
+     /// the compute and at the graphics bind point ([`bind_planes`](Self::bind_planes)).
+     planes: [bool; 2],
+-    /// The count of the arrays' writes (`Arrays::writes`) as the current segment's command
+-    /// buffer last bound set 1 at the compute and at the graphics bind point, on a device that
+-    /// binds the sets again after a write (`Core::rebinds_arrays`).
++    /// The count of set 1's writes (`Arrays::writes`) as the current segment's command buffer last
++    /// bound set 1 at the compute and at the graphics bind point, on a device that binds the sets
++    /// again after a write (`Core::rebinds_arrays`).
+     arrays_at: [u64; 2],
+-    /// The same count as it last bound set 2 at each bind point
+-    /// ([`bind_planes`](Self::bind_planes)): its own, so that a bind of one set leaves the
+-    /// other's owed.
++    /// The count of set 2's writes (`Arrays::plane_writes`) as it last bound set 2 at each bind
++    /// point ([`bind_planes`](Self::bind_planes)): separate from set 1's writes so updating one
++    /// set never forces rebinding the other.
+     planes_at: [u64; 2],
+     /// The push constant bytes the current segment's command buffer holds.
+     pushed: Pushed,
+@@ -2368,11 +2368,16 @@ impl Building {
+         point: vk::PipelineBindPoint,
+     ) -> Result<bool, Error> {
+         let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
+-        // Bound again where an element was written since it was bound here, on a device whose
+-        // commands do not see the write (`Core::rebinds_arrays`). The count is read before the
+-        // bind is recorded, so a write beside the bind is found again.
+-        let writes = core.arrays.writes();
+-        let written = core.rebinds_arrays && self.planes_at[at] != writes;
++        // Bound again where an element of set 2 was written since it was bound here, on a device
++        // whose commands do not see the write (`Core::rebinds_arrays`). The count is read before
++        // the bind is recorded, so a write beside the bind is found again.
++        let (written, writes) = match core.rebinds_arrays {
++            true => {
++                let writes = core.arrays.plane_writes();
++                (self.planes_at[at] != writes, writes)
++            }
++            false => (false, 0),
++        };
+         if self.planes[at] && !written {
+             return Ok(false);
+         }
+@@ -2451,12 +2456,12 @@ impl Building {
+         Ok(())
+     }
+ 
+-    /// Whether the arrays' elements were written since the current segment's command buffer bound
++    /// Whether set 1's elements were written since the current segment's command buffer bound
+     /// set 1 at the compute (`at` 0) or the graphics (`at` 1) bind point, on a device whose
+     /// commands do not see such a write (`Core::rebinds_arrays`): the caller binds set 1 there
+-    /// again. Set 2 keeps a count of its own ([`bind_planes`](Self::bind_planes)). It keeps the
+-    /// count it found, read before the bind is recorded, so a write beside the bind is found
+-    /// again. False on every other device.
++    /// again. Set 2 keeps its own counter ([`Arrays::plane_writes`],
++    /// [`bind_planes`](Self::bind_planes)). The count is read before the bind is recorded, so a
++    /// write beside the bind is found again. False on every other device.
+     fn arrays_written(&mut self, core: &Core, at: usize) -> bool {
+         if !core.rebinds_arrays {
+             return false;
