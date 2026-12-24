@@ -299,6 +299,9 @@
     <string name="settings_mac_resolution">Độ phân giải màn hình</string>
     <string name="settings_mac_resolution_auto_detail">Tự động (%1$s)</string>
     <string name="settings_mac_resolution_desktop_override">Bị ghi đè bởi Desktop trên máy tính</string>
+    <string name="settings_mac_orientation">Hướng màn hình</string>
+    <string name="settings_mac_orientation_landscape">Ngang</string>
+    <string name="settings_mac_orientation_portrait">Dọc</string>
     <string name="settings_refresh">Tần số quét</string>
     <string name="settings_refresh_auto">Tự động</string>
     <string name="settings_refresh_auto_detail">Tự động: vẽ nhanh nhất theo tần số quét của màn hình</string>
