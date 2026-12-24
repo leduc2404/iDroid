@@ -237,12 +237,15 @@ void test_init_enable_and_wait() {
       std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - past_start).count();
   check(!past_ok && past_ms < 200, "wait_for_report_until returns false promptly for past deadline");
 
-  // Short future deadline times out without a report.
+  // Short future deadline times out without a report and does not return early.
   const auto to_start = Clock::now();
-  const bool to_ok = battery::wait_for_report_until(to_start + std::chrono::milliseconds(20));
+  const auto to_deadline = to_start + std::chrono::milliseconds(20);
+  const bool to_ok = battery::wait_for_report_until(to_deadline);
+  const auto to_end = Clock::now();
   const auto to_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - to_start).count();
-  check(!to_ok && to_ms < 500, "wait_for_report_until times out when no report arrives");
+      std::chrono::duration_cast<std::chrono::milliseconds>(to_end - to_start).count();
+  check(!to_ok && to_end >= to_deadline && to_ms < 500,
+        "wait_for_report_until waits until deadline and times out when no report arrives");
 
   // Background report wakes wait_for_report_until via shared futex well before timeout.
   const auto wake_start = Clock::now();
