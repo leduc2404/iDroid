@@ -7,7 +7,7 @@ import java.util.Arrays;
 /**
  * Unit tests for {@link BluetoothSbc}: header/CRC/pool/bounds validation, decoder history
  * preservation across rejected frames, all four sample-rate/channel modes, non-zero input and
- * output offsets, joint-stereo mask handling, zero-scale silence, and 16-bit PCM clamping.
+ * output offsets, joint-stereo mask handling, bounded zero-scale output, and 16-bit PCM clamping.
  */
 public final class BluetoothSbcTest {
     private static void check(boolean condition, String what) {
@@ -72,12 +72,18 @@ public final class BluetoothSbcTest {
         Arrays.fill(pcmA, (short) 12345);
         short[] sentinel = pcmA.clone();
 
-        // Short input buffer (smaller than header).
-        check(dec.decode(new byte[header - 1], 0, pcmA, 0) == -1, "buffer shorter than header");
+        // Empty input and truncated headers that still start with a valid syncword/format/pool.
+        byte[] shortHeader = Arrays.copyOf(warm, header - 1);
+        byte[] tailHeader = new byte[header];
+        System.arraycopy(shortHeader, 0, tailHeader, 1, header - 1);
+        check(dec.decode(new byte[0], 0, pcmA, 0) == -1, "empty input");
+        check(dec.decode(shortHeader, 0, pcmA, 0) == -1, "valid header truncated before end");
+        check(dec.decode(tailHeader, 1, pcmA, 0) == -1, "valid header prefix past buffer room");
 
-        // Negative or out-of-range source offset.
+        // Negative, end-of-buffer, and overflowing source offsets.
         check(dec.decode(warm, -1, pcmA, 0) == -1, "negative pos");
-        check(dec.decode(warm, warm.length - header + 1, pcmA, 0) == -1, "pos past header room");
+        check(dec.decode(warm, warm.length, pcmA, 0) == -1, "pos equal to buffer length");
+        check(dec.decode(warm, Integer.MAX_VALUE, pcmA, 0) == -1, "overflowing pos");
 
         // Negative or insufficient output buffer offset.
         check(dec.decode(warm, 0, pcmA, -1) == -1, "negative at");
@@ -158,18 +164,33 @@ public final class BluetoothSbcTest {
     }
 
     private static void testJointStereoMaskIgnoresSubband7Bit() {
+        // Assign scale factor 10 exclusively to subband 7 in both channels so allocate(16) puts
+        // 8 bits in each channel's subband 7 and 0 bits elsewhere. With non-zero, distinct channel
+        // payloads, applying reserved mask bit 0 (0x01) would change the decoded PCM noticeably.
+        byte[] subband7Only = new byte[] {
+                0, 0, 0, 0x0a,
+                0, 0, 0, 0x0a
+        };
         BluetoothSbc a = new BluetoothSbc(44100, true, 16, 40);
         BluetoothSbc b = new BluetoothSbc(44100, true, 16, 40);
-        byte[] f0 = buildFrame(44100, true, 28, 0xfe, defaultScales(), 23);
-        byte[] f1 = buildFrame(44100, true, 28, 0xff, defaultScales(), 23);
+        byte[] f0 = buildFrame(44100, true, 16, 0xfe, subband7Only, 23);
+        byte[] f1 = buildFrame(44100, true, 16, 0xff, subband7Only, 23);
         short[] out0 = new short[256];
         short[] out1 = new short[256];
         check(a.decode(f0, 0, out0, 0) == f0.length, "joint mask 0xfe decode");
         check(b.decode(f1, 0, out1, 0) == f1.length, "joint mask 0xff decode");
+        boolean nonZero = false;
+        boolean channelsDiffer = false;
+        for (int i = 0; i < out0.length; i += 2) {
+            if (out0[i] != 0 || out0[i + 1] != 0) nonZero = true;
+            if (out0[i] != out0[i + 1]) channelsDiffer = true;
+        }
+        check(nonZero, "subband 7 fixture must produce non-zero PCM");
+        check(channelsDiffer, "subband 7 fixture must exercise distinct L/R samples");
         check(Arrays.equals(out0, out1), "joint stereo LSB (subband 7) must be ignored");
     }
 
-    private static void testZeroScalesProduceSilence() {
+    private static void testZeroScalesProduceLowAmplitudeOutput() {
         byte[] zeros = new byte[8];
         byte[] frame = buildFrame(48000, false, 16, 0, zeros, 0);
         // Zero payload bytes too.
@@ -178,12 +199,17 @@ public final class BluetoothSbcTest {
 
         BluetoothSbc dec = new BluetoothSbc(48000, false, 16, 32);
         short[] pcm = new short[256];
-        check(dec.decode(frame, 0, pcm, 0) == frame.length, "zero-scale decode");
-        for (short s : pcm) {
-            // Even with zero-coded samples, decoded levels remain well within 16-bit bounds
-            // and never explode; check symmetric bounded output.
-            check(s >= -32768 && s <= 32767, "sample out of short range");
+        int peak = 0;
+        // SBC midpoint reconstruction adds +1/levels to raw 0 with scale 2^1, yielding a small
+        // non-zero DC floor measured at [-5, 2] across 4 consecutive frames.
+        for (int i = 0; i < 4; ++i) {
+            check(dec.decode(frame, 0, pcm, 0) == frame.length, "zero-scale decode");
+            for (short s : pcm) {
+                int mag = Math.abs((int) s);
+                if (mag > peak) peak = mag;
+            }
         }
+        check(peak <= 8, "zero-scale frame exceeded low-amplitude bound: " + peak);
     }
 
     private static void testSaturationClamping() {
@@ -217,7 +243,7 @@ public final class BluetoothSbcTest {
             }
         }
         testJointStereoMaskIgnoresSubband7Bit();
-        testZeroScalesProduceSilence();
+        testZeroScalesProduceLowAmplitudeOutput();
         testSaturationClamping();
         System.out.println("BluetoothSbcTest: ok");
     }
