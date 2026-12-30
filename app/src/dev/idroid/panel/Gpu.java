@@ -116,6 +116,20 @@ final class Gpu {
                 && a.probe == Probe.YES;
     }
 
+    /**
+     * Enables RenderBox GPU rendering (RB_DISABLE_GPU=0) on SM8850 (Adreno 840) Turnip UBWC_HINT
+     * in addition to full-floor system drivers. Overridable via files/ikernel.args.
+     */
+    static boolean supportsRenderBoxGpu(Attempt a, TurnipMode turnip) {
+        if (supportsRenderBoxGpu(a)) return true;
+        return a != null && !a.small && !a.adapt
+                && a.driver == Driver.TURNIP
+                && turnip == TurnipMode.UBWC_HINT
+                && a.probe == Probe.YES
+                && Build.VERSION.SDK_INT >= 31
+                && "SM8850".equalsIgnoreCase(Build.SOC_MODEL);
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -790,6 +804,9 @@ final class Gpu {
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
+        // App-launched gpu-host connects directly to this app's display socket (SO_PEERCRED
+        // verified), avoiding the extra libidroidrelay.so process and double socket hop per frame.
+        b.environment().put("IDROID_DISPLAY_DIRECT", "1");
         return b.start();
     }
 
@@ -853,6 +870,10 @@ final class Gpu {
 
     /** The rendering options shared with scripts/boot-gpu.sh. */
     static void addRenderingEnvironment(List<String> o, Device device, Attempt a) {
+        addRenderingEnvironment(o, device, a, TurnipMode.SAFE);
+    }
+
+    static void addRenderingEnvironment(List<String> o, Device device, Attempt a, TurnipMode turnip) {
         if (device != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
@@ -871,7 +892,7 @@ final class Gpu {
             Collections.addAll(o, "--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0",
                     "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
         }
-        String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
+        String rbDisable = supportsRenderBoxGpu(a, turnip) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
@@ -922,7 +943,7 @@ final class Gpu {
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
-        addRenderingEnvironment(o, device, a);
+        addRenderingEnvironment(o, device, a, TurnipMode.current(c));
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.

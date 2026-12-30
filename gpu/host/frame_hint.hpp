@@ -119,6 +119,11 @@ class FrameHint {
   using CreateSession = void* (*)(void* manager, const int32_t* tids, size_t size, int64_t target_ns);
   using UpdateTarget = int (*)(void* session, int64_t target_ns);
   using ReportActual = int (*)(void* session, int64_t actual_ns);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using PreferPowerEfficiency = int (*)(void* session, bool enabled);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void*);
+  using WorkDurationSetNs = void (*)(void*, int64_t);
   using CloseSession = void (*)(void* session);
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
@@ -259,6 +264,13 @@ class FrameHint {
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
+    ReportActual2 report2 = nullptr;
+    PreferPowerEfficiency prefer_power_efficiency = nullptr;
+    WorkDurationCreate work_duration_create = nullptr;
+    WorkDurationRelease work_duration_release = nullptr;
+    WorkDurationSetNs work_duration_set_start = nullptr;
+    WorkDurationSetNs work_duration_set_total = nullptr;
+    WorkDurationSetNs work_duration_set_cpu = nullptr;
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
@@ -279,6 +291,10 @@ class FrameHint {
     loaded_ = true;
   }
 
+  ~FrameHint() {
+    if (work_duration_ && seams_.work_duration_release) seams_.work_duration_release(work_duration_);
+  }
+
   // The placement scan has already read every comm. Pass its result to the
   // reporting thread, which owns the session and knows its own priority in it.
   // Queue creation must not wait for an Android hint call.
@@ -287,7 +303,19 @@ class FrameHint {
     std::sort(threads.begin(), threads.end(), [](const Thread& a, const Thread& b) { return a.tid < b.tid; });
     std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
     if (!hold) return;
+    bool urgent = false;
+    if (!all_.empty()) {
+      for (const Thread& t : threads) {
+        if (std::binary_search(all_.begin(), all_.end(), t.tid)) continue;
+        const ThreadKind k = classify_comm(t.comm.c_str());
+        if (k == ThreadKind::kWindow || k == ThreadKind::kFrame || k == ThreadKind::kVgpu) {
+          urgent = true;
+          break;
+        }
+      }
+    }
     pending_at_ = seams_.now();
+    pending_urgent_ = urgent;
     pending_.swap(threads);
   }
 
@@ -323,12 +351,17 @@ class FrameHint {
     // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
     // on Android PowerHAL implementations that anchor session target on create.
     initial_target_ns_ = effective_target;
-    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
+    const bool fresh_pending =
+        placement_scans && pending_at_ > threads_at_ && now - pending_at_ <= 500000000;
+    if (threads_at_ < 0 || (fresh_pending && pending_urgent_) || now - threads_at_ >= kThreadRefreshNs) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
+      // When a fresh placement scan introduces a new render/vGPU worker, consume it
+      // on the next frame instead of waiting 2 s.
       if (!placement_scans || threads_at_ < 0)
         update_threads(now, seams_.threads(), nullptr);
-      else if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) {
+      else if (fresh_pending) {
+        pending_urgent_ = false;
         // Drop threads that exited after the placement scan before handing the snapshot to ADPF.
         if (seams_.thread_alive) {
           const int32_t self = seams_.self();
@@ -376,11 +409,12 @@ class FrameHint {
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    auto send = [&](void* session, int64_t duration) {
+    const int64_t start_ns = now > actual_ns ? now - actual_ns : 1;
+    auto send = [&](void* session, bool gpu, int64_t duration) {
       if (!session) return 0;
       if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      return seams_.report(session, duration);
+        seams_.notify_workload_increase(session, true, gpu, "idroid-resume");
+      return report_session(session, start_ns, duration);
     };
     int64_t guest_ns = reported_ns;
     int64_t cpu = 0;
@@ -401,9 +435,33 @@ class FrameHint {
         guest_ns = std::max(guest_ns, effective_target * 2);
       }
     }
-    send(session_, reported_ns);
-    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
+    send(session_, true, reported_ns);
+    if (send(guest_session_, false, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
+  }
+
+  // Finger down on the panel: wake Android's PowerHAL before the guest lays out frame 1 so
+  // prime cores and GPU clocks ramp immediately instead of waiting for a stalled frame.
+  void touch_boost() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || !loaded_ || (!session_ && !guest_session_)) return;
+    const int64_t now = seams_.now();
+    if (last_touch_boost_at_ >= 0 && now >= last_touch_boost_at_ &&
+        now - last_touch_boost_at_ < kTouchBoostMinGapNs)
+      return;
+    last_touch_boost_at_ = now;
+    const int64_t boost_ns = (target_ns_ > 0 ? target_ns_ : (kSecondNs / 120) * 3 / 4) * 2;
+    const int64_t start_ns = now > boost_ns ? now - boost_ns : 1;
+    if (session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session_, true, true, "idroid-touch");
+      report_session(session_, start_ns, boost_ns);
+    }
+    if (guest_session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(guest_session_, true, false, "idroid-touch");
+      report_session(guest_session_, start_ns, boost_ns);
+    }
   }
 
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
@@ -462,17 +520,19 @@ class FrameHint {
                                  : initial_target_ns_ ? initial_target_ns_
                                                       : kSecondNs / 60;
     const int64_t boost_ns = boost_target * 2;
+    const int64_t start_ns = now > boost_ns ? now - boost_ns : 1;
     if (seams_.notify_workload_increase) {
       seams_.notify_workload_increase(guest_session_, true, true, "idroid-launch");
       if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-launch");
     }
-    if (seams_.report(guest_session_, boost_ns) && seams_.guest_runtime) ++guest_errors_;
+    if (report_session(guest_session_, start_ns, boost_ns) && seams_.guest_runtime) ++guest_errors_;
   }
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int64_t kTouchBoostMinGapNs = 80000000;  // 80 ms throttle for touch boosts
   static constexpr int64_t kLaunchBoostCooldownNs = 100000000;
   // Bridge the initial 50 ms GuestWork scan + one frame pair so short compositor swaps
   // during SpringBoard's zoom animation do not immediately pull ADPF headroom back down.
@@ -594,6 +654,21 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35.
+    seams_.prefer_power_efficiency = reinterpret_cast<PreferPowerEfficiency>(
+        dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"));
+    seams_.report2 =
+        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.work_duration_create =
+        reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release =
+        reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu = reinterpret_cast<WorkDurationSetNs>(
+        dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -800,6 +875,23 @@ class FrameHint {
     return chosen;
   }
 
+  // Reports actual work duration via API 35+ reportActualWorkDuration2 when available,
+  // omitting actualGpuDurationNanos (not measured separately here) and falling back to
+  // reportActualWorkDuration if the HAL rejects the structured sample.
+  int report_session(void* session, int64_t start_ns, int64_t reported_ns) {
+    if (seams_.report2 && seams_.work_duration_create && seams_.work_duration_set_start &&
+        seams_.work_duration_set_total && seams_.work_duration_set_cpu) {
+      if (!work_duration_) work_duration_ = seams_.work_duration_create();
+      if (work_duration_) {
+        seams_.work_duration_set_start(work_duration_, start_ns > 0 ? start_ns : 1);
+        seams_.work_duration_set_total(work_duration_, reported_ns);
+        seams_.work_duration_set_cpu(work_duration_, reported_ns);
+        if (seams_.report2(session, work_duration_) == 0) return 0;
+      }
+    }
+    return seams_.report(session, reported_ns);
+  }
+
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
     count = std::min(count, want.size());
@@ -808,9 +900,10 @@ class FrameHint {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
       const int64_t create_target =
-          target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
+          initial_target_ns_ ? initial_target_ns_ : (target_ns_ ? target_ns_ : kSecondNs / 60);
       session_ = seams_.create(manager_, want.data(), count, create_target);
       if (!session_) return false;
+      if (seams_.prefer_power_efficiency) seams_.prefer_power_efficiency(session_, false);
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -1024,6 +1117,7 @@ class FrameHint {
                                                   : kSecondNs / 60;
       void* session = seams_.create(manager_, take.data(), take.size(), target);
       if (!session) return false;
+      if (seams_.prefer_power_efficiency) seams_.prefer_power_efficiency(session, false);
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = session;
       guest_target_ns_ = guest_target_ns_ ? guest_target_ns_ : target_ns_;
@@ -1152,6 +1246,7 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   struct Guest {
     int32_t tid;
@@ -1170,12 +1265,14 @@ class FrameHint {
   int64_t guest_cpu_ns_ = 0;
   unsigned guest_samples_ = 0, guest_bounds_ = 0, guest_errors_ = 0;
   int64_t last_launch_boost_at_ = -1;
+  int64_t last_touch_boost_at_ = -1;
   int64_t launch_floor_until_ = 0;
   int32_t launch_tid_ = 0;
   std::vector<int32_t> all_;   // this process's, as last read
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
+  bool pending_urgent_ = false;
   int64_t snapshot_requested_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;

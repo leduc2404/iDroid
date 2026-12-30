@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,22 +163,45 @@ static int32_t transform_for_quarter_turns(int q) {
   }
 }
 
-// Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
+// Android ADPF (API 33+ / 35+ / 36+): resolved dynamically so this library still loads on Android 10+.
 typedef struct APerformanceHintManager APerformanceHintManager;
 typedef struct APerformanceHintSession APerformanceHintSession;
+typedef struct AWorkDuration AWorkDuration;
 static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static int (*g_hint_report_work2)(APerformanceHintSession*, AWorkDuration*);
+static int (*g_hint_prefer_power_eff)(APerformanceHintSession*, bool);
+static AWorkDuration* (*g_work_duration_create)(void);
+static void (*g_work_duration_set_start)(AWorkDuration*, int64_t);
+static void (*g_work_duration_set_total)(AWorkDuration*, int64_t);
+static void (*g_work_duration_set_cpu)(AWorkDuration*, int64_t);
+static int (*g_hint_notify_workload)(APerformanceHintSession*, bool, bool, const char*);
+static pthread_mutex_t g_hint_lock = PTHREAD_MUTEX_INITIALIZER;
 static APerformanceHintSession* g_hint_session;
+static AWorkDuration* g_work_duration;
+static _Atomic int64_t g_last_touch_boost_ns;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
-static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
+static int64_t g_hint_applied_ns;             // the target the session was told (g_hint_lock)
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 
 static int64_t mono_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void report_hint_session_locked(int64_t start_ns, int64_t duration_ns) {
+  if (!g_hint_session || duration_ns <= 0) return;
+  if (g_hint_report_work2 && g_work_duration && g_work_duration_set_start &&
+      g_work_duration_set_total && g_work_duration_set_cpu) {
+    g_work_duration_set_start(g_work_duration, start_ns > 0 ? start_ns : 1);
+    g_work_duration_set_total(g_work_duration, duration_ns);
+    g_work_duration_set_cpu(g_work_duration, duration_ns);
+    if (g_hint_report_work2(g_hint_session, g_work_duration) == 0) return;
+  }
+  if (g_hint_report_work) g_hint_report_work(g_hint_session, duration_ns);
 }
 
 static void hint_init_for_tid(int32_t tid) {
@@ -191,6 +215,19 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_report_work2 = (int (*)(APerformanceHintSession*, AWorkDuration*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration2");
+    g_hint_prefer_power_eff = (int (*)(APerformanceHintSession*, bool))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_setPreferPowerEfficiency");
+    g_work_duration_create = (AWorkDuration* (*)(void))dlsym(RTLD_DEFAULT, "AWorkDuration_create");
+    g_work_duration_set_start = (void (*)(AWorkDuration*, int64_t))
+        dlsym(RTLD_DEFAULT, "AWorkDuration_setWorkPeriodStartTimestampNanos");
+    g_work_duration_set_total = (void (*)(AWorkDuration*, int64_t))
+        dlsym(RTLD_DEFAULT, "AWorkDuration_setActualTotalDurationNanos");
+    g_work_duration_set_cpu = (void (*)(AWorkDuration*, int64_t))
+        dlsym(RTLD_DEFAULT, "AWorkDuration_setActualCpuDurationNanos");
+    g_hint_notify_workload = (int (*)(APerformanceHintSession*, bool, bool, const char*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease");
   }
   if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
   APerformanceHintManager* mgr = g_hint_mgr();
@@ -199,20 +236,26 @@ static void hint_init_for_tid(int32_t tid) {
   g_hint_target_ns = target;
   int64_t initial = display_clamp_period_ns(
       target, display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
-  g_hint_session = g_hint_create(mgr, &tid, 1, initial);
-  if (g_hint_session) {
-    g_hint_applied_ns = initial;
-    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)initial);
-  } else {
-    // A rate of -1: the power HAL has no hint sessions, for this process or any other.
-    int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
-        dlsym(RTLD_DEFAULT, "APerformanceHint_getPreferredUpdateRateNanos");
-    LOGI("display link: ADPF hint session refused (preferred rate %lld ns)", rate ? (long long)rate(mgr) : 0LL);
+  pthread_mutex_lock(&g_hint_lock);
+  if (!g_hint_session) {
+    g_hint_session = g_hint_create(mgr, &tid, 1, initial);
+    if (g_hint_session) {
+      g_hint_applied_ns = initial;
+      if (g_hint_prefer_power_eff) g_hint_prefer_power_eff(g_hint_session, false);
+      if (!g_work_duration && g_hint_report_work2 && g_work_duration_create &&
+          g_work_duration_set_start && g_work_duration_set_total && g_work_duration_set_cpu) {
+        g_work_duration = g_work_duration_create();
+      }
+      LOGI("display link: ADPF hint session active (target %lld ns)", (long long)initial);
+    } else {
+      // A rate of -1: the power HAL has no hint sessions, for this process or any other.
+      int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
+          dlsym(RTLD_DEFAULT, "APerformanceHint_getPreferredUpdateRateNanos");
+      LOGI("display link: ADPF hint session refused (preferred rate %lld ns)", rate ? (long long)rate(mgr) : 0LL);
+    }
   }
+  pthread_mutex_unlock(&g_hint_lock);
 }
-
-// This revision uses the Android 13+ work-duration session API and omits the
-// Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
 // iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
@@ -1344,13 +1387,15 @@ static void serve(int fd) {
       }
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);
+      pthread_mutex_lock(&g_hint_lock);
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
-      if (g_hint_session && g_hint_report_work) {
+      if (g_hint_session) {
         int64_t dt = mono_ns() - t0;
-        if (dt > 0) g_hint_report_work(g_hint_session, dt);
+        if (dt > 0) report_hint_session_locked(t0, dt);
       }
+      pthread_mutex_unlock(&g_hint_lock);
       if (resized) tell_java(g_on_frame_size);
       if (color_changed) tell_java(g_on_color_applied);
     } else {
@@ -1905,4 +1950,31 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
     send_display_refresh_locked();
   }
   pthread_mutex_unlock(&g_client_lock);
+}
+
+// Finger down on the panel: rate-limited (80 ms) wake for local and gpu-host ADPF sessions.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_touchBoostNative(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  const int64_t now = mono_ns();
+  int64_t prev = atomic_load_explicit(&g_last_touch_boost_ns, memory_order_relaxed);
+  if (prev > 0 && now >= prev && now - prev < 80000000LL) return;
+  if (!atomic_compare_exchange_strong_explicit(&g_last_touch_boost_ns, &prev, now,
+                                               memory_order_acq_rel, memory_order_relaxed))
+    return;
+  pthread_mutex_lock(&g_client_lock);
+  if (g_client >= 0) {
+    struct DisplayPacket p = {kDisplayTouchBoost, 0, 0, 0, 0};
+    (void)send(g_client, &p, sizeof p, MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
+  pthread_mutex_unlock(&g_client_lock);
+  pthread_mutex_lock(&g_hint_lock);
+  if (g_hint_session) {
+    const int64_t boost_ns = (g_hint_applied_ns > 0 ? g_hint_applied_ns : 8333333LL) * 2;
+    const int64_t start_ns = now > boost_ns ? now - boost_ns : 1;
+    if (g_hint_notify_workload)
+      g_hint_notify_workload(g_hint_session, true, true, "idroid-touch");
+    report_hint_session_locked(start_ns, boost_ns);
+  }
+  pthread_mutex_unlock(&g_hint_lock);
 }

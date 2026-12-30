@@ -92,6 +92,7 @@ enum {
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
   kDisplayFrameColor = 0x43464449,  // 'IDFC'
+  kDisplayTouchBoost = 0x42544449,  // 'IDTB' (app -> host: finger down, boost ADPF sessions)
 };
 
 enum {
