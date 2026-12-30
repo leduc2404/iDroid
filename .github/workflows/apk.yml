@@ -79,7 +79,7 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
+    if: needs.ios-kept.outputs.hit != 'true' && github.repository == 'tiann/iDroid'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -159,16 +159,17 @@ jobs:
       # caches) leave no artifact to take either, and the download fails: run it again.
       - uses: actions/cache/restore@v6
         id: kept
+        if: github.repository == 'tiann/iDroid'
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
       - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: github.repository == 'tiann/iDroid' && steps.kept.outputs.cache-hit != 'true'
         with:
           name: ios
           path: build/ios
       - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: github.repository == 'tiann/iDroid' && steps.kept.outputs.cache-hit != 'true'
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
@@ -264,9 +265,69 @@ jobs:
         run: scripts/build.sh
 
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+        if: github.repository == 'tiann/iDroid'
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+      - name: Reuse untouched iOS guest parts and driver libs from matching upstream beta APK (fork without xcode-27 runner)
+        if: github.repository != 'tiann/iDroid'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
+          curl -fsSL -o "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" \
+            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+          echo "fc8e3f68cc1b173c7b55eaece23f87a7774acecb69c193affa312b2e16152e8a  $RUNNER_TEMP/upstream-apk/iDroid-beta.apk" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" 'assets/*' -d "$RUNNER_TEMP/upstream-assets"
+          A="$RUNNER_TEMP/upstream-assets/assets"
+          mkdir -p build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
+            build/camera build/guest-airplay build/guest-audio build/guest-audio-mac \
+            build/guest-gamepad build/guest-daemon build/guest-installer/share \
+            build/guest-hooks/ios build/guest-hooks/tvos \
+            build/guest-stopwatch/native-clock-phone build/guest-stopwatch/native-clock-watch \
+            build/guest-dns build/guest-location
+          cp -R "$A/gpu/reims-graphics.bundle" build/gpu/bundle/
+          [ ! -d "$A/gpu-watch/reims-graphics.bundle" ] || cp -R "$A/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
+          [ ! -d "$A/gpu-mac/reims-graphics.bundle" ] || cp -R "$A/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
+          cp "$A/camera/ISP.mediacapture" build/camera/
+          [ ! -f "$A/daemons/idroid-camera-zoom.dylib" ] || cp "$A/daemons/idroid-camera-zoom.dylib" build/camera/
+          cp "$A/airplay/H264H7.videoencoder" build/guest-airplay/
+          cp -R "$A/audio/iDroidAudio.driver" build/guest-audio/
+          [ ! -d "$A/gamepad/GamepadOutput.plugin" ] || cp -R "$A/gamepad/GamepadOutput.plugin" build/guest-gamepad/
+          [ ! -d "$A/audio-mac/iDroidAudio.driver" ] || cp -R "$A/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
+          [ ! -f "$A/daemons/idroid-daemon" ] || cp "$A/daemons/idroid-daemon" build/guest-daemon/
+          [ ! -f "$A/daemons-tv/idroid-daemon" ] || cp "$A/daemons-tv/idroid-daemon" build/guest-daemon/idroid-daemon-tvos
+          for f in idroid-map-snapshot.dylib idroid-sensors.dylib idroid-airdrop.dylib idroid-status-bar.dylib; do
+            [ ! -f "$A/daemons/$f" ] || cp "$A/daemons/$f" build/guest-installer/
+          done
+          for p in ios tvos; do
+            for f in launchdhook-idroid.dylib SystemHook-idroid.dylib; do
+              [ ! -f "$A/hooks-$p/$f" ] || cp "$A/hooks-$p/$f" "build/guest-hooks/$p/"
+            done
+          done
+          for side in phone watch; do
+            [ ! -f "$A/native-clock-$side/idroid-stopwatch.dylib" ] || \
+              cp "$A/native-clock-$side/idroid-stopwatch.dylib" "build/guest-stopwatch/native-clock-$side/"
+          done
+          [ ! -f "$A/daemons-mac/idroid-dns" ] || cp "$A/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
+          [ ! -f "$A/daemons-mac/idroid-mac-input" ] || cp "$A/daemons-mac/idroid-mac-input" build/guest-installer/idroid-mac-input
+          [ ! -f "$A/daemons-mac/idroid-location" ] || cp "$A/daemons-mac/idroid-location" build/guest-location/idroid-location-mac
+          [ ! -d "$A/share/Payload" ] || cp -R "$A/share/Payload" build/guest-installer/share/
+          # Reuse untouched Turnip/PanVK/libadrenotools driver libraries when the driver sources
+          # are unchanged (avoids rebuilding Mesa and protects forks from gitlab.freedesktop.org outages).
+          if [ "${{ steps.driver.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p build/gpu/driver
+            unzip -q -j "$RUNNER_TEMP/upstream-apk/iDroid-beta.apk" \
+              lib/arm64-v8a/libfile_redirect_hook.so \
+              lib/arm64-v8a/libgsl_alloc_hook.so \
+              lib/arm64-v8a/libhook_impl.so \
+              lib/arm64-v8a/libidroid_vulkan.so \
+              lib/arm64-v8a/libmain_hook.so \
+              lib/arm64-v8a/libvulkan_freedreno.so \
+              lib/arm64-v8a/libvulkan_panfrost.so \
+              -d build/gpu/driver
+            sed -n '/^== Mesa /,$p' "$A/NOTICES.txt" > build/gpu/driver/LICENSES.txt
+          fi
+          rm -rf "$RUNNER_TEMP/upstream-apk" "$RUNNER_TEMP/upstream-assets"
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -294,7 +355,7 @@ jobs:
         run: scripts/build-gpu.sh host
 
       - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
-        if: steps.driver.outputs.cache-hit != 'true'
+        if: steps.driver.outputs.cache-hit != 'true' && github.repository == 'tiann/iDroid'
         run: |
           scripts/gpu-sources.sh libadrenotools mesa panvk
           sudo apt-get update -q
