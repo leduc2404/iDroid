@@ -502,4 +502,15 @@
     <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
+    <string name="settings_iauth_title">iAuth (Apple Account / iCloud / App Store)</string>
+    <string name="settings_iauth_not_installed">Not installed · Tap to download v%1$s or copy repo URL</string>
+    <string name="settings_iauth_outdated">Installed v%1$s · Update available: v%2$s</string>
+    <string name="settings_iauth_installed">Installed v%1$s · Open iAuth app to manage .fpauth</string>
+    <string name="settings_iauth_dialog_body">tiann/iauth v%1$s adds Apple Account, iCloud (2FA), App Store, and opt-in offline FairPlay decryption via idroid-fairplayd.\n\nStatus: %2$s\n\nImportant: App Store apps remain encrypted (cryptid=1). To launch them, import your own .fpauth (exported from an Apple Silicon Mac signed into the same Apple Account) or 16-byte credential in the iAuth app, then reinstall the app from the App Store.\n\nAdding https://iauth.cc/ in Irisin installs ElleKit and iAuth together. Downloading the .deb below places the SHA-256 verified package in Files → On My iPhone → iDroidShare for offline install in Irisin.</string>
+    <string name="settings_iauth_download">Download v%1$s (.deb)</string>
+    <string name="settings_iauth_copy_repo">Copy iauth.cc</string>
+    <string name="settings_iauth_copied">Copied https://iauth.cc/</string>
+    <string name="settings_iauth_downloading">Downloading iAuth v%1$s…</string>
+    <string name="settings_iauth_downloaded">Saved %1$s to Files → On My iPhone → iDroidShare. Open it in Irisin, ensure tweak injection is enabled, then restart iDroid.</string>
+    <string name="settings_iauth_download_failed">Failed to download iAuth v%1$s: %2$s</string>
 </resources>

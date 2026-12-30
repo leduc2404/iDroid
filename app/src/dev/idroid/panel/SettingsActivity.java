@@ -987,6 +987,11 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_tweaks,
                         "tweaks injection substrate roothide rootless 插件 注入 越狱", Page.DEVICE,
                         R.drawable.ic_ui_home_device, grey);
+                if (current.ios()) {
+                    indexSetting(R.string.settings_iauth_title,
+                            "iauth apple account icloud app store fairplay fpauth", Page.DEVICE,
+                            R.drawable.ic_ui_home_device, grey);
+                }
                 if (BootstrapAccounts.file(root) != null) {
                     indexSetting(R.string.bootstrap_password_row,
                             "password alpine ssh sudo root mobile bootstrap 密码 越狱 引导", Page.DEVICE,
@@ -1583,6 +1588,16 @@ public final class SettingsActivity extends Activity {
                                     render();
                                 }).show();
                     });
+            if (current.ios()) {
+                String iauthVer = IauthHelper.installedVersion(root, effective.jbroot);
+                String iauthSummary = iauthVer == null
+                        ? getString(R.string.settings_iauth_not_installed, IauthHelper.VERSION)
+                        : IauthHelper.isOutdated(iauthVer)
+                                ? getString(R.string.settings_iauth_outdated, iauthVer, IauthHelper.VERSION)
+                                : getString(R.string.settings_iauth_installed, iauthVer);
+                row(jbGroup, getString(R.string.settings_iauth_title), iauthSummary,
+                        v -> showIauthDialog(root, effective.layout, iauthSummary));
+            }
             if (BootstrapAccounts.file(root) != null) {
                 row(jbGroup, getString(R.string.bootstrap_password_row),
                         BootstrapAccounts.pending(root) && !BootstrapAccounts.usesDefaultPassword(root)
@@ -1617,6 +1632,52 @@ public final class SettingsActivity extends Activity {
                         v -> confirmUninstallBootstrap(current, root));
             }
         }
+    }
+
+    private void showIauthDialog(java.io.File root, String layout, String summary) {
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_iauth_title)
+                .setMessage(getString(R.string.settings_iauth_dialog_body, IauthHelper.VERSION, summary))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton(R.string.settings_iauth_copy_repo, (d, w) -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("iauth", IauthHelper.REPO_URL));
+                    }
+                    android.widget.Toast.makeText(this, R.string.settings_iauth_copied,
+                            android.widget.Toast.LENGTH_SHORT).show();
+                })
+                .setPositiveButton(getString(R.string.settings_iauth_download, IauthHelper.VERSION),
+                        (d, w) -> downloadIauthDeb(root, layout))
+                .show();
+    }
+
+    private void downloadIauthDeb(java.io.File root, String layout) {
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_iauth_title)
+                .setMessage(getString(R.string.settings_iauth_downloading, IauthHelper.VERSION))
+                .setCancelable(false)
+                .show();
+        new Thread(() -> {
+            String message;
+            try {
+                java.io.File saved = IauthHelper.downloadAndStage(root, layout);
+                message = getString(R.string.settings_iauth_downloaded, saved.getName());
+            } catch (java.io.IOException e) {
+                message = getString(R.string.settings_iauth_download_failed,
+                        IauthHelper.VERSION, e.getMessage());
+            }
+            final String result = message;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                Dialogs.builder(this)
+                        .setTitle(R.string.settings_iauth_title)
+                        .setMessage(result)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .show();
+            });
+        }, "iauth-download").start();
     }
 
     private void probeBootstrapAsync(Device current, java.io.File root, DaemonClient.BootstrapInfo shownLocal) {

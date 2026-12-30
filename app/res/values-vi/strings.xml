@@ -499,4 +499,15 @@
     <string name="settings_mac_orientation">Hướng hiển thị</string>
     <string name="settings_mac_orientation_landscape">Ngang</string>
     <string name="settings_mac_orientation_portrait">Dọc</string>
+    <string name="settings_iauth_title">iAuth (Apple Account / iCloud / App Store)</string>
+    <string name="settings_iauth_not_installed">Chưa cài · Chạm để tải v%1$s hoặc sao chép repo</string>
+    <string name="settings_iauth_outdated">Đã cài v%1$s · Có bản mới: v%2$s</string>
+    <string name="settings_iauth_installed">Đã cài v%1$s · Mở app iAuth để quản lý .fpauth</string>
+    <string name="settings_iauth_dialog_body">tiann/iauth v%1$s bổ sung Apple Account, iCloud (2FA), App Store và giải mã FairPlay offline tùy chọn qua idroid-fairplayd.\n\nTrạng thái: %2$s\n\nLưu ý quan trọng: app từ App Store vẫn bị mã hóa (cryptid=1). Để mở được, bạn cần nhập file .fpauth (xuất từ Mac Apple Silicon đăng nhập cùng tài khoản Apple) hoặc file credential 16 byte của chính bạn trong app iAuth, sau đó tải/cài lại app từ App Store.\n\nThêm https://iauth.cc/ trong Irisin sẽ cài cả ElleKit và iAuth. Nút tải bên dưới sẽ lưu gói .deb đã kiểm tra SHA-256 vào Tệp → Trên iPhone của tôi → iDroidShare để mở bằng Irisin.</string>
+    <string name="settings_iauth_download">Tải v%1$s (.deb)</string>
+    <string name="settings_iauth_copy_repo">Chép iauth.cc</string>
+    <string name="settings_iauth_copied">Đã sao chép https://iauth.cc/</string>
+    <string name="settings_iauth_downloading">Đang tải iAuth v%1$s…</string>
+    <string name="settings_iauth_downloaded">Đã lưu %1$s vào Tệp → Trên iPhone của tôi → iDroidShare. Mở bằng Irisin, bật nạp tweak rồi khởi động lại iDroid.</string>
+    <string name="settings_iauth_download_failed">Tải iAuth v%1$s thất bại: %2$s</string>
 </resources>
